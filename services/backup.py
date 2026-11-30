@@ -1,8 +1,10 @@
 import asyncio
+import json
 import os
 import posixpath
 import time
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlparse
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -11,6 +13,8 @@ from astrbot.api.message_components import File
 from ..lib.onebot_files import (
     extract_flash_descriptors_from_segments,
     extract_flash_descriptors_from_text,
+    get_bot_caller,
+    is_http_url,
     is_self_event,
     maybe_int_id,
     normalize_message_segments,
@@ -33,6 +37,10 @@ class BackupService(PluginService):
     PRIVATE_CACHE_TTL_SECONDS = 24 * 3600
     MAX_PRIVATE_CACHE_USERS = 200
     MAX_PRIVATE_CACHE_RECORDS_PER_USER = 200
+    MAX_PENDING_AUTOBACKUP_ITEMS = 500
+    MAX_PENDING_RETRY_CYCLES = 10
+    PATROL_POLL_SECONDS = 30
+    PATROL_RECONNECT_COOLDOWN_SECONDS = 15
 
     def __init__(self, plugin):
         super().__init__(plugin)
@@ -41,6 +49,14 @@ class BackupService(PluginService):
         self._target_locks_guard = asyncio.Lock()
         self._autobackup_full_cancel_events = {}
         self._autobackup_full_meta = {}
+        self._patrol_cancel_events: Dict[str, asyncio.Event] = {}
+        self._patrol_run_lock = asyncio.Lock()
+        self._patrol_wakeup_event = asyncio.Event()
+        self._patrol_task: Optional[asyncio.Task] = None
+        self._patrol_manual_reason: Optional[str] = None
+        self._startup_catchup_done: bool = False
+        self._last_patrol_time: float = 0.0
+        self._pending_queue_lock = asyncio.Lock()
         self._recent_autobackup_fingerprints: Dict[str, float] = {}
         self._private_transfer_cache: Dict[str, List[Dict]] = {}
         self.target = BackupTargetManager(self)
@@ -92,6 +108,98 @@ class BackupService(PluginService):
         text = str(reason or "")
         return "文件不存在" in text or "code=-103" in text or "已过期" in text
 
+    def _is_plugin_owned_temp_path(self, file_path: Optional[str]) -> bool:
+        """判断本地文件路径是否位于本插件私有数据目录内，防止误删 NapCat/框架共享缓存文件。"""
+        if not file_path:
+            return False
+        try:
+            real_file = os.path.realpath(file_path)
+            real_data = os.path.realpath(self.data_dir)
+            return real_file.startswith(real_data + os.sep)
+        except OSError:
+            return False
+
+    def _get_pending_autobackup_file(self) -> str:
+        return os.path.join(self.data_dir, "autobackup_pending.json")
+
+    def _load_pending_autobackup_items(self) -> List[Dict]:
+        pending_file = self._get_pending_autobackup_file()
+        try:
+            if not os.path.exists(pending_file):
+                return []
+            with open(pending_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+        except Exception as e:
+            logger.warning(f"读取自动备份待补偿队列失败: {pending_file}, err={e}")
+        return []
+
+    def _save_pending_autobackup_items(self, items: List[Dict]):
+        pending_file = self._get_pending_autobackup_file()
+        try:
+            if not items:
+                if os.path.exists(pending_file):
+                    os.remove(pending_file)
+                return
+            with open(pending_file, "w", encoding="utf-8") as f:
+                json.dump(items[-self.MAX_PENDING_AUTOBACKUP_ITEMS:], f, ensure_ascii=False, indent=2)
+        except Exception as e:
+            logger.warning(f"保存自动备份待补偿队列失败: {pending_file}, err={e}")
+
+    async def _enqueue_pending_autobackup(
+        self,
+        target_dir: str,
+        item: Dict,
+        group_id: str = "",
+        user_id: str = "",
+        reason: str = "",
+    ):
+        """将非永久性失败的自动备份条目持久化入队，供后台巡检补传。"""
+        if self._is_permanent_group_file_error(reason):
+            return
+        cleaned_item = self._sanitize_retry_item(item)
+        if not (cleaned_item.get("file_id") or cleaned_item.get("fileset_id") or is_http_url(cleaned_item.get("url"))):
+            return
+
+        norm_dir = self._normalize_openlist_path(target_dir or "/")
+        fid_tok = str(
+            cleaned_item.get("file_id")
+            or cleaned_item.get("fileset_id")
+            or cleaned_item.get("file_name")
+            or ""
+        ).strip().strip("/")
+        fidx = cleaned_item.get("file_index", "")
+        fsize = self._backup_item_size(cleaned_item)
+        dedup_key = f"{norm_dir}|{group_id}|{user_id}|{fid_tok}|{fidx}|{fsize}"
+
+        async with self._pending_queue_lock:
+            entries = self._load_pending_autobackup_items()
+            updated = False
+            for existing in entries:
+                if existing.get("key") == dedup_key:
+                    existing["item"] = cleaned_item
+                    existing["last_reason"] = self._short_backup_fail_reason(reason)
+                    existing["updated_at"] = time.time()
+                    updated = True
+                    break
+            if not updated:
+                entries.append({
+                    "key": dedup_key,
+                    "target_dir": norm_dir,
+                    "group_id": str(group_id or ""),
+                    "user_id": str(user_id or ""),
+                    "item": cleaned_item,
+                    "retry_cycles": 0,
+                    "last_reason": self._short_backup_fail_reason(reason),
+                    "updated_at": time.time(),
+                })
+            self._save_pending_autobackup_items(entries)
+            logger.info(
+                f"📌 [自动备份] 已加入待补偿重试队列: {norm_dir}/{cleaned_item.get('file_name')} "
+                f"(reason={self._short_backup_fail_reason(reason)})"
+            )
+
     def record_private_transfer_cache(
         self,
         user_id: str,
@@ -141,22 +249,98 @@ class BackupService(PluginService):
             self._private_transfer_cache.pop(uid, None)
         return valid
 
-    def _is_duplicate_autobackup_event(self, fingerprint: str) -> bool:
-        """拦截同一文件在短时间内因通知事件+消息段同时上报引发的重复自动备份。"""
-        now = time.monotonic()
+    def _prune_autobackup_fingerprints(self, now: float):
         expired = [
             k for k, ts in self._recent_autobackup_fingerprints.items()
             if now - ts > self.AUTOBACKUP_DEDUP_TTL_SECONDS
         ]
         for k in expired:
             self._recent_autobackup_fingerprints.pop(k, None)
-        if fingerprint in self._recent_autobackup_fingerprints:
-            return True
-        if len(self._recent_autobackup_fingerprints) >= self.MAX_AUTOBACKUP_DEDUP_KEYS:
+
+    def _record_autobackup_fingerprint_key(self, key: str, now: float):
+        if len(self._recent_autobackup_fingerprints) >= self.MAX_AUTOBACKUP_DEDUP_KEYS and key not in self._recent_autobackup_fingerprints:
             oldest = min(self._recent_autobackup_fingerprints, key=self._recent_autobackup_fingerprints.get)
             self._recent_autobackup_fingerprints.pop(oldest, None)
-        self._recent_autobackup_fingerprints[fingerprint] = now
+        self._recent_autobackup_fingerprints[key] = now
+
+    def _is_duplicate_autobackup_event(self, fingerprint: str) -> bool:
+        """拦截同一闪传或通用事件在短时间内重复上报引发的重复自动备份。"""
+        now = time.monotonic()
+        self._prune_autobackup_fingerprints(now)
+        if fingerprint in self._recent_autobackup_fingerprints:
+            return True
+        self._record_autobackup_fingerprint_key(fingerprint, now)
         return False
+
+    def _is_duplicate_file_autobackup_event(
+        self,
+        scope_key: str,
+        file_id: Optional[str],
+        file_name: str,
+        file_size: Optional[int],
+    ) -> bool:
+        """
+        拦截同一文件在短时间内因 notice + message 双事件同时上报引发的重复自动备份。
+        兼容两事件中 file_id 有无前导 '/' 差异，以及其中一个事件缺失 file_id 的情况。
+        """
+        now = time.monotonic()
+        self._prune_autobackup_fingerprints(now)
+        norm_fid = str(file_id).strip().strip("/") if file_id not in (None, "") else ""
+        safe_name = self._sanitize_remote_filename(file_name, fallback="file")
+        size_tok = str(file_size) if file_size is not None else "?"
+        name_size_suffix = f"{safe_name}:{size_tok}"
+
+        if norm_fid:
+            fid_key = f"{scope_key}:fid:{norm_fid}"
+            nofid_key = f"{scope_key}:nofid:{name_size_suffix}"
+            if fid_key in self._recent_autobackup_fingerprints or nofid_key in self._recent_autobackup_fingerprints:
+                self._record_autobackup_fingerprint_key(fid_key, now)
+                return True
+            self._record_autobackup_fingerprint_key(fid_key, now)
+            self._record_autobackup_fingerprint_key(f"{scope_key}:any:{name_size_suffix}", now)
+            return False
+
+        nofid_key = f"{scope_key}:nofid:{name_size_suffix}"
+        any_key = f"{scope_key}:any:{name_size_suffix}"
+        if nofid_key in self._recent_autobackup_fingerprints or any_key in self._recent_autobackup_fingerprints:
+            return True
+        self._record_autobackup_fingerprint_key(nofid_key, now)
+        return False
+
+    @staticmethod
+    def _extract_safe_name_and_url(
+        name_candidates: List,
+        raw_file_field=None,
+        raw_url_field=None,
+        fallback_name: str = "",
+    ) -> Tuple[str, str]:
+        """提取文件名与下载 URL，避免将 data['file'] 中的 HTTP 链接误当成文件名。"""
+        file_url = str(raw_url_field).strip() if is_http_url(raw_url_field) else ""
+        if not file_url and is_http_url(raw_file_field):
+            file_url = str(raw_file_field).strip()
+
+        chosen_name = ""
+        for cand in name_candidates:
+            if cand not in (None, "") and not is_http_url(cand):
+                text = str(cand).strip()
+                if text:
+                    chosen_name = text
+                    break
+
+        if not chosen_name and raw_file_field not in (None, "") and not is_http_url(raw_file_field):
+            raw_str = str(raw_file_field).strip()
+            if raw_str:
+                chosen_name = os.path.basename(raw_str.replace("\\", "/")) or raw_str
+
+        if not chosen_name and fallback_name and not is_http_url(fallback_name):
+            chosen_name = str(fallback_name).strip()
+
+        if not chosen_name and file_url:
+            url_basename = posixpath.basename(unquote(urlparse(file_url).path or "").rstrip("/"))
+            if url_basename:
+                chosen_name = url_basename
+
+        return chosen_name, file_url
 
     def _extract_autobackup_payloads(self, event: AstrMessageEvent) -> Tuple[List[Dict], List[Dict]]:
         """
@@ -169,23 +353,35 @@ class BackupService(PluginService):
             return [], []
 
         group_id = self._get_event_group_id(event)
-        user_id = str(event.get_sender_id() or read_field(raw_event_data, "user_id") or "")
+        sender_id_val = ""
+        get_sender_id = getattr(event, "get_sender_id", None)
+        if callable(get_sender_id):
+            try:
+                sender_id_val = str(get_sender_id() or "")
+            except Exception:
+                sender_id_val = ""
+        user_id = str(sender_id_val or read_field(raw_event_data, "user_id") or "")
         is_cmd = self._is_openlist_command_message(event)
         get_messages = getattr(event, "get_messages", None)
         raw_messages = (get_messages() or []) if callable(get_messages) else []
         file_components = [msg for msg in raw_messages if isinstance(msg, File)]
 
         def component_payload(component: File) -> Dict:
+            comp_name, comp_url = self._extract_safe_name_and_url(
+                [read_field(component, "name"), read_field(component, "file_name")],
+                raw_file_field=read_field(component, "file"),
+                raw_url_field=read_field(component, "url"),
+            )
             return {
                 "group_id": group_id,
                 "user_id": user_id,
-                "file_name": read_field(component, "name") or read_field(component, "file"),
+                "file_name": comp_name,
                 "file_id": read_field(component, "file_id"),
                 "file_hash": read_field(component, "file_hash"),
                 "file_size": to_int_or_none(
                     read_field(component, "file_size") or read_field(component, "size")
                 ),
-                "file_url": read_field(component, "url"),
+                "file_url": comp_url,
                 "busid": read_field(component, "busid", 0),
                 "file_component": component,
                 "source": "component",
@@ -194,10 +390,10 @@ class BackupService(PluginService):
         notice_type = read_field(raw_event_data, "notice_type")
         if notice_type == "group_upload":
             file_info = read_field(raw_event_data, "file", {}) or {}
-            file_name = (
-                read_field(file_info, "name")
-                or read_field(file_info, "file_name")
-                or read_field(file_info, "file")
+            file_name, file_url = self._extract_safe_name_and_url(
+                [read_field(file_info, "name"), read_field(file_info, "file_name")],
+                raw_file_field=read_field(file_info, "file"),
+                raw_url_field=read_field(file_info, "url", read_field(raw_event_data, "url")),
             )
             file_id = (
                 read_field(file_info, "id")
@@ -213,7 +409,7 @@ class BackupService(PluginService):
                 "file_size": to_int_or_none(
                     read_field(file_info, "size", read_field(raw_event_data, "file_size"))
                 ),
-                "file_url": read_field(file_info, "url", read_field(raw_event_data, "url")),
+                "file_url": file_url,
                 "busid": read_field(file_info, "busid", read_field(raw_event_data, "busid", 0)),
                 "file_component": None,
                 "source": "notice_group_upload",
@@ -221,10 +417,10 @@ class BackupService(PluginService):
 
         if notice_type == "offline_file":
             file_info = read_field(raw_event_data, "file", {}) or {}
-            file_name = (
-                read_field(file_info, "name")
-                or read_field(file_info, "file_name")
-                or read_field(file_info, "file")
+            file_name, file_url = self._extract_safe_name_and_url(
+                [read_field(file_info, "name"), read_field(file_info, "file_name")],
+                raw_file_field=read_field(file_info, "file"),
+                raw_url_field=read_field(file_info, "url", read_field(raw_event_data, "url")),
             )
             file_id = (
                 read_field(file_info, "id")
@@ -240,7 +436,7 @@ class BackupService(PluginService):
                 "file_size": to_int_or_none(
                     read_field(file_info, "size", read_field(raw_event_data, "file_size"))
                 ),
-                "file_url": read_field(file_info, "url", read_field(raw_event_data, "url")),
+                "file_url": file_url,
                 "busid": 0,
                 "file_component": None,
                 "source": "notice_offline_file",
@@ -257,15 +453,24 @@ class BackupService(PluginService):
                 if not isinstance(segment_dict, dict) or segment_dict.get("type") != "file":
                     continue
                 data_dict = segment_dict.get("data", {}) or {}
-                file_name = data_dict.get("name") or data_dict.get("file_name") or data_dict.get("file")
+                prelim_name = data_dict.get("name") or data_dict.get("filename") or data_dict.get("file_name")
                 file_component = None
-                for component in file_components:
-                    if getattr(component, "name", None) == file_name:
-                        file_component = component
-                        break
+                if prelim_name and not is_http_url(prelim_name):
+                    for component in file_components:
+                        if getattr(component, "name", None) == prelim_name:
+                            file_component = component
+                            break
                 if file_component is None and file_component_index < len(file_components):
                     file_component = file_components[file_component_index]
                 file_component_index += 1
+
+                comp_fallback_name = getattr(file_component, "name", "") if file_component else ""
+                file_name, file_url = self._extract_safe_name_and_url(
+                    [data_dict.get("name"), data_dict.get("filename"), data_dict.get("file_name")],
+                    raw_file_field=data_dict.get("file"),
+                    raw_url_field=data_dict.get("url"),
+                    fallback_name=comp_fallback_name,
+                )
 
                 file_payloads.append({
                     "group_id": group_id,
@@ -274,7 +479,7 @@ class BackupService(PluginService):
                     "file_id": data_dict.get("file_id") or data_dict.get("id"),
                     "file_hash": data_dict.get("file_hash") or data_dict.get("hash"),
                     "file_size": to_int_or_none(data_dict.get("file_size") or data_dict.get("size")),
-                    "file_url": data_dict.get("url"),
+                    "file_url": file_url,
                     "busid": data_dict.get("busid", 0),
                     "file_component": file_component,
                     "source": "message",
@@ -289,6 +494,19 @@ class BackupService(PluginService):
                 })
         else:
             file_payloads = [component_payload(component) for component in file_components]
+            comp_json_segments = [
+                {"type": "json", "data": {"data": read_field(comp, "data")}}
+                for comp in raw_messages
+                if type(comp).__name__.lower() == "json" and read_field(comp, "data")
+            ]
+            if comp_json_segments:
+                for desc in extract_flash_descriptors_from_segments(comp_json_segments, include_plain_text=False):
+                    flash_payloads.append({
+                        "group_id": group_id,
+                        "user_id": user_id,
+                        "descriptor": desc,
+                        "source": "flash_component",
+                    })
             if not is_cmd:
                 for desc in extract_flash_descriptors_from_text(getattr(event, "message_str", "") or ""):
                     flash_payloads.append({
@@ -360,6 +578,71 @@ class BackupService(PluginService):
             else:
                 self._target_lock_refs[target_key] = refs
 
+    async def _resolve_group_upload_target_dir(
+        self,
+        onebot_target,
+        group_id: str,
+        file_id: Optional[str],
+        target_root_path: str,
+    ) -> str:
+        """
+        OneBot group_upload 事件不携带文件夹路径；通过快速比对群根目录/子目录定位文件真实所属子文件夹，
+        避免子目录上传被平铺到根目录后与全量备份产生双份重复。
+        """
+        norm_root = self._normalize_openlist_path(target_root_path or "/")
+        norm_fid = str(file_id or "").strip().strip("/")
+        if not group_id or not norm_fid or not get_bot_caller(onebot_target):
+            return norm_root
+
+        try:
+            gid = maybe_int_id(group_id)
+            try:
+                res = await self.scanner._fetch_group_folder_listing(
+                    onebot_target, gid, folder_id="/", current_path="", expected_count=0
+                )
+                files, folders, err = res
+                if err:
+                    return norm_root
+            except Exception:
+                return norm_root
+
+            if not folders:
+                return norm_root
+
+            for f_item in files:
+                cand_id = str(f_item.get("file_id") or f_item.get("id") or f_item.get("fileId") or "").strip().strip("/")
+                if cand_id and cand_id == norm_fid:
+                    return norm_root
+
+            for folder in folders[:30]:
+                sub_id = folder.get("folder_id") or folder.get("id") or folder.get("folderId")
+                sub_name = (
+                    folder.get("folder_name")
+                    or folder.get("name")
+                    or folder.get("folderName")
+                    or ""
+                )
+                if not sub_id or not sub_name:
+                    continue
+                sub_files, _, sub_err = await self.scanner._fetch_group_folder_listing(
+                    onebot_target,
+                    gid,
+                    folder_id=str(sub_id),
+                    current_path=sub_name,
+                    expected_count=0,
+                )
+                if sub_err:
+                    continue
+                for sf in sub_files:
+                    cand_id = str(sf.get("file_id") or sf.get("id") or sf.get("fileId") or "").strip().strip("/")
+                    if cand_id and cand_id == norm_fid:
+                        safe_sub = sanitize_relative_subpath(sub_name, fallback_name="folder")
+                        return self._normalize_openlist_path(f"{norm_root.rstrip('/')}/{safe_sub}")
+        except Exception as e:
+            logger.debug(f"定位群文件所属子文件夹跳过: group={group_id}, file_id={file_id}, err={e}")
+
+        return norm_root
+
     async def _run_single_file_autobackup(
         self,
         event: AstrMessageEvent,
@@ -385,51 +668,72 @@ class BackupService(PluginService):
                     logger.info(f"⏭️ [自动备份] 文件 {safe_name} 事件大小 {file_size} 超过限制 {max_size_mb}MB，跳过。")
                     return
 
-                logger.info(f"🚀 [自动备份] 发现新文件: {safe_name} -> {target_path}")
-                target_key = self._normalize_openlist_path(f"{target_path.rstrip('/')}/{safe_name}")
+                onebot_target = self._resolve_onebot_target(event)
+                effective_target_dir = (
+                    await self._resolve_group_upload_target_dir(onebot_target, group_id, file_id, target_path)
+                    if group_id and file_id
+                    else self._normalize_openlist_path(target_path)
+                )
+
+                logger.info(f"🚀 [自动备份] 发现新文件: {safe_name} -> {effective_target_dir}")
+                target_key = self._normalize_openlist_path(f"{effective_target_dir.rstrip('/')}/{safe_name}")
                 target_lock = await self._acquire_target_lock(target_key)
                 try:
+                    source_type = "group" if group_id else "private"
+                    item = {
+                        "source_type": source_type,
+                        "user_id": user_id,
+                        "file_id": file_id,
+                        "file_hash": file_hash,
+                        "file_name": safe_name,
+                        "file_size": file_size,
+                        "busid": busid,
+                        "url": file_url,
+                    }
                     async with self._create_openlist_client(user_config) as client:
-                        if not await client.ensure_dir(target_path):
-                            logger.error(f"❌ [自动备份] 创建目标目录失败: {target_path}")
+                        if not await client.ensure_dir(effective_target_dir):
+                            logger.error(f"❌ [自动备份] 创建目标目录失败: {effective_target_dir}")
+                            await self._enqueue_pending_autobackup(
+                                effective_target_dir, item, group_id=group_id, user_id=user_id, reason="创建目标目录失败"
+                            )
                             return
+
                         skip_existing = self._get_bool_config(user_config, "backup_skip_existing", True)
-                        source_type = "group" if group_id else "private"
-                        item = {
-                            "source_type": source_type,
-                            "user_id": user_id,
-                            "file_id": file_id,
-                            "file_hash": file_hash,
-                            "file_name": safe_name,
-                            "file_size": file_size,
-                            "busid": busid,
-                            "url": file_url,
-                        }
-                        target_file_name = safe_name
+                        existing_files = await self.target.openlist_files_by_name(
+                            client, effective_target_dir, refresh=True
+                        )
                         if skip_existing:
-                            existing_files = await self.target.openlist_files_by_name(client, target_path, refresh=True)
                             existing = existing_files.get(safe_name)
                             if existing and self.target.existing_entry_matches(existing, file_size):
-                                logger.info(f"⏭️ [自动备份] 跳过已存在文件: {target_path}/{safe_name}")
+                                logger.info(f"⏭️ [自动备份] 跳过已存在文件: {effective_target_dir}/{safe_name}")
                                 return
-                            target_file_name = self.target.resolve_target_name(
-                                existing_files,
-                                safe_name,
-                                item,
-                            )
-                            if target_file_name != safe_name:
-                                item["_backup_target_name"] = target_file_name
-                                logger.info(f"📌 [自动备份] 同名冲突文件改名备份: {safe_name} -> {target_file_name}")
+
+                        target_file_name = self.target.resolve_target_name(
+                            existing_files,
+                            safe_name,
+                            item,
+                        )
+                        if skip_existing and target_file_name != safe_name:
+                            resolved_existing = existing_files.get(target_file_name)
+                            if resolved_existing and self.target.existing_entry_matches(resolved_existing, file_size):
+                                logger.info(
+                                    f"⏭️ [自动备份] 跳过已存在同名改名文件: {effective_target_dir}/{target_file_name}"
+                                )
+                                return
+                        if target_file_name != safe_name:
+                            item["_backup_target_name"] = target_file_name
+                            logger.info(f"📌 [自动备份] 同名冲突文件改名备份: {safe_name} -> {target_file_name}")
 
                         retry_attempts = self._get_positive_int_config(user_config, "backup_retry_attempts", 3)
                         retry_delay = self._get_positive_int_config(user_config, "backup_retry_delay", 5, minimum=0)
+                        fail_reason = "上传失败"
                         if file_url or file_id:
-                            success, _ = await self.uploader.upload_group_file_with_retry(
-                                self._resolve_onebot_target(event),
+                            success, fail_reason = await self.uploader.upload_group_file_with_retry(
+                                onebot_target,
                                 client,
                                 maybe_int_id(group_id) if group_id else None,
                                 item,
-                                target_path,
+                                effective_target_dir,
                                 retry_attempts,
                                 retry_delay,
                                 initial_url=file_url,
@@ -448,22 +752,43 @@ class BackupService(PluginService):
                             if max_size_mb > 0 and actual_size > (max_size_mb * 1024 * 1024):
                                 logger.info(f"⏭️ [自动备份] 文件 {safe_name} 实际下载大小 {actual_size} 超过限制 {max_size_mb}MB，跳过。")
                                 return
-                            success = await client.upload_file(file_path, target_path, target_file_name)
+                            success = await client.upload_file(file_path, effective_target_dir, target_file_name)
+                            fail_reason = "本地组件文件上传失败"
                         else:
                             logger.warning(f"⚠️ [自动备份] 无可用下载来源，跳过文件: {safe_name}")
                             return
 
                         if success:
                             logger.info(f"✅ [自动备份] 文件 {target_file_name} 上传成功。")
-                            self._invalidate_openlist_cache(user_config, target_path, user_id or None)
+                            self._invalidate_openlist_cache(user_config, effective_target_dir, user_id or None)
                         else:
-                            logger.error(f"❌ [自动备份] 文件 {target_file_name} 上传失败。")
+                            logger.error(f"❌ [自动备份] 文件 {target_file_name} 上传失败: {fail_reason}")
+                            await self._enqueue_pending_autobackup(
+                                effective_target_dir, item, group_id=group_id, user_id=user_id, reason=fail_reason
+                            )
                 finally:
                     await self._release_target_lock(target_key, target_lock)
             except Exception as e:
                 logger.error(f"❌ [自动备份] 处理文件 {file_name} 出错: {e}", exc_info=True)
+                await self._enqueue_pending_autobackup(
+                    target_path,
+                    {
+                        "source_type": "group" if group_id else "private",
+                        "user_id": user_id,
+                        "file_id": file_id,
+                        "file_hash": file_hash,
+                        "file_name": self._sanitize_remote_filename(file_name, fallback="file"),
+                        "file_size": file_size,
+                        "busid": busid,
+                        "url": file_url,
+                    },
+                    group_id=group_id,
+                    user_id=user_id,
+                    reason=str(e),
+                )
             finally:
-                self._remove_file_quietly(file_path, f"[自动备份] 临时文件 file={file_name}")
+                if self._is_plugin_owned_temp_path(file_path):
+                    self._remove_file_quietly(file_path, f"[自动备份] 临时文件 file={file_name}")
 
     async def _run_flash_autobackup(
         self,
@@ -474,66 +799,75 @@ class BackupService(PluginService):
         group_id: str = "",
         user_id: str = "",
     ) -> None:
-        """后台解析并自动备份 QQ 闪传文件集中的所有符合条件的文件（保留子目录结构）。"""
-        async with self.autobackup_semaphore:
-            try:
-                fileset_id, flash_files = await resolve_flash_transfer_files(event, descriptor)
-                if not flash_files:
-                    logger.warning(f"⚠️ [闪传自动备份] 未解析到闪传文件列表: {descriptor}")
-                    return
-                logger.info(
-                    f"⚡ [闪传自动备份] 解析到 {len(flash_files)} 个闪传文件 (fileset={fileset_id}) -> {target_root_path}"
-                )
-                allowed_exts = self._get_extension_filter(user_config, "backup_allowed_extensions")
-                max_size_mb = self._get_size_limit_mb(user_config, "backup_max_size", 0)
-                max_size = max_size_mb * 1024 * 1024 if max_size_mb > 0 else 0
-                retry_attempts = self._get_positive_int_config(user_config, "backup_retry_attempts", 3)
-                retry_delay = self._get_positive_int_config(user_config, "backup_retry_delay", 5, minimum=0)
-                skip_existing = self._get_bool_config(user_config, "backup_skip_existing", True)
+        """后台解析并自动备份 QQ 闪传文件集中的所有符合条件的文件（按单文件粒度控制并发信号量，保留子目录结构）。"""
+        try:
+            onebot_target = self._resolve_onebot_target(event)
+            fileset_id, flash_files = await resolve_flash_transfer_files(onebot_target, descriptor)
+            if not flash_files:
+                logger.warning(f"⚠️ [闪传自动备份] 未解析到闪传文件列表: {descriptor}")
+                return
+            logger.info(
+                f"⚡ [闪传自动备份] 解析到 {len(flash_files)} 个闪传文件 (fileset={fileset_id}) -> {target_root_path}"
+            )
+            allowed_exts = self._get_extension_filter(user_config, "backup_allowed_extensions")
+            max_size_mb = self._get_size_limit_mb(user_config, "backup_max_size", 0)
+            max_size = max_size_mb * 1024 * 1024 if max_size_mb > 0 else 0
+            retry_attempts = self._get_positive_int_config(user_config, "backup_retry_attempts", 3)
+            retry_delay = self._get_positive_int_config(user_config, "backup_retry_delay", 5, minimum=0)
+            skip_existing = self._get_bool_config(user_config, "backup_skip_existing", True)
 
-                async with self._create_openlist_client(user_config) as client:
-                    ensured_dirs = set()
-                    uploaded_any = False
-                    for raw_item in flash_files:
-                        item = self.scanner._strip_transient_fields(raw_item)
-                        file_name = item.get("file_name") or "flash_file"
-                        file_size = to_int_or_none(item.get("file_size"))
-                        if allowed_exts and os.path.splitext(file_name.lower())[1] not in allowed_exts:
-                            continue
-                        if max_size > 0 and file_size is not None and file_size > max_size:
-                            continue
+            async with self._create_openlist_client(user_config) as client:
+                ensured_dirs = set()
+                uploaded_any = False
+                for raw_item in flash_files:
+                    item = self.scanner._strip_transient_fields(raw_item)
+                    file_name = item.get("file_name") or "flash_file"
+                    file_size = to_int_or_none(item.get("file_size"))
+                    if allowed_exts and os.path.splitext(file_name.lower())[1] not in allowed_exts:
+                        continue
+                    if max_size > 0 and file_size is not None and file_size > max_size:
+                        continue
 
-                        rel_path = sanitize_relative_subpath(
-                            item.get("relative_path") or file_name,
-                            fallback_name=file_name,
-                        )
-                        rel_dir = posixpath.dirname(rel_path)
-                        target_dir = (
-                            self._normalize_openlist_path(f"{target_root_path.rstrip('/')}/{rel_dir}")
-                            if rel_dir
-                            else self._normalize_openlist_path(target_root_path)
-                        )
-                        lock_key = self._normalize_openlist_path(f"{target_dir.rstrip('/')}/{file_name}")
+                    rel_path = sanitize_relative_subpath(
+                        item.get("relative_path") or file_name,
+                        fallback_name=file_name,
+                    )
+                    rel_dir = posixpath.dirname(rel_path)
+                    target_dir = (
+                        self._normalize_openlist_path(f"{target_root_path.rstrip('/')}/{rel_dir}")
+                        if rel_dir
+                        else self._normalize_openlist_path(target_root_path)
+                    )
+                    lock_key = self._normalize_openlist_path(f"{target_dir.rstrip('/')}/{file_name}")
+                    async with self.autobackup_semaphore:
                         target_lock = await self._acquire_target_lock(lock_key)
                         try:
                             if target_dir not in ensured_dirs:
                                 if not await client.ensure_dir(target_dir):
                                     logger.error(f"❌ [闪传自动备份] 创建目录失败: {target_dir}")
+                                    await self._enqueue_pending_autobackup(
+                                        target_dir, item, group_id=group_id, user_id=user_id, reason="创建目标目录失败"
+                                    )
                                     continue
                                 ensured_dirs.add(target_dir)
 
+                            existing_files = await self.target.openlist_files_by_name(client, target_dir, refresh=True)
                             if skip_existing:
-                                existing_files = await self.target.openlist_files_by_name(client, target_dir, refresh=True)
                                 existing = existing_files.get(file_name)
                                 if existing and self.target.existing_entry_matches(existing, file_size):
                                     logger.info(f"⏭️ [闪传自动备份] 跳过已存在文件: {target_dir}/{file_name}")
                                     continue
-                                resolved_name = self.target.resolve_target_name(existing_files, file_name, item)
-                                if resolved_name != file_name:
-                                    item["_backup_target_name"] = resolved_name
+                            resolved_name = self.target.resolve_target_name(existing_files, file_name, item)
+                            if skip_existing and resolved_name != file_name:
+                                resolved_existing = existing_files.get(resolved_name)
+                                if resolved_existing and self.target.existing_entry_matches(resolved_existing, file_size):
+                                    logger.info(f"⏭️ [闪传自动备份] 跳过已存在同名改名文件: {target_dir}/{resolved_name}")
+                                    continue
+                            if resolved_name != file_name:
+                                item["_backup_target_name"] = resolved_name
 
-                            ok, _ = await self.uploader.upload_group_file_with_retry(
-                                self._resolve_onebot_target(event),
+                            ok, fail_reason = await self.uploader.upload_group_file_with_retry(
+                                onebot_target,
                                 client,
                                 maybe_int_id(group_id) if group_id else None,
                                 item,
@@ -544,13 +878,17 @@ class BackupService(PluginService):
                             )
                             if ok:
                                 uploaded_any = True
+                            else:
+                                await self._enqueue_pending_autobackup(
+                                    target_dir, item, group_id=group_id, user_id=user_id, reason=fail_reason
+                                )
                         finally:
                             await self._release_target_lock(lock_key, target_lock)
 
-                    if uploaded_any:
-                        self._invalidate_openlist_cache(user_config, target_root_path, user_id or None)
-            except Exception as e:
-                logger.error(f"❌ [闪传自动备份] 处理闪传出错: {e}", exc_info=True)
+                if uploaded_any:
+                    self._invalidate_openlist_cache(user_config, target_root_path, user_id or None)
+        except Exception as e:
+            logger.error(f"❌ [闪传自动备份] 处理闪传出错: {e}", exc_info=True)
 
     def _resolve_autobackup_context(self, group_id: str, user_id: str) -> Tuple[Optional[str], Optional[Dict], str]:
         """返回 (target_path, effective_config, scope_key)。"""
@@ -564,8 +902,325 @@ class BackupService(PluginService):
             return target_path, effective_cfg, f"private:{user_id}"
         return None, None, ""
 
+    def _has_autobackup_targets_or_pending(self, global_cfg: Optional[Dict] = None) -> bool:
+        cfg = global_cfg or self.get_global_config()
+        if cfg.get("autobackup_groups"):
+            return True
+        for entry in cfg.get("autobackup_private_users") or []:
+            uid = self._autobackup_entry_group_id(entry)
+            if uid and uid not in ("*", "all"):
+                return True
+        return bool(self._load_pending_autobackup_items())
+
+    def _cancel_patrol_for_key(self, cancel_key: str):
+        patrol_evt = self._patrol_cancel_events.get(cancel_key)
+        if patrol_evt and not patrol_evt.is_set():
+            patrol_evt.set()
+
+    def trigger_autobackup_catchup(self, reason: str = "连接恢复补漏"):
+        """触发一次后台自动备份巡检补漏（异步合并唤醒，不阻塞事件回调）。"""
+        self._patrol_manual_reason = reason
+        self._patrol_wakeup_event.set()
+        if (self._patrol_task is None or self._patrol_task.done()) and self._has_autobackup_targets_or_pending():
+            self.start_autobackup_patrol()
+
+    def start_autobackup_patrol(self):
+        """启动后台自动备份巡检守护协程（负责启动补扫、断线重连补扫、定时巡检与失败队列补偿）。"""
+        if self._patrol_task is not None and not self._patrol_task.done():
+            return self._patrol_task
+        self._patrol_task = self._spawn_background_task(self._autobackup_patrol_loop())
+        return self._patrol_task
+
+    def stop_autobackup_patrol(self):
+        """停止后台自动备份巡检守护协程。"""
+        for evt in list(self._patrol_cancel_events.values()):
+            evt.set()
+        if self._patrol_task is not None and not self._patrol_task.done():
+            self._patrol_task.cancel()
+        self._patrol_wakeup_event.set()
+
+    async def _retry_pending_autobackup_queue(self, onebot_target, global_cfg: Dict) -> Tuple[int, int]:
+        """重试持久化的自动备份失败补偿队列，返回 (成功数, 剩余待重试数)。"""
+        async with self._pending_queue_lock:
+            pending_entries = self._load_pending_autobackup_items()
+        if not pending_entries:
+            return 0, 0
+
+        recovered = 0
+        remaining_keys = {}
+        for entry in pending_entries:
+            key = entry.get("key")
+            target_dir = entry.get("target_dir") or "/"
+            group_id = str(entry.get("group_id") or "")
+            user_id = str(entry.get("user_id") or "")
+            item = dict(entry.get("item") or {})
+            cycles = int(entry.get("retry_cycles", 0) or 0)
+            cfg = global_cfg if group_id else (self.get_user_config(user_id) if user_id else global_cfg)
+            if not self._validate_config(cfg):
+                remaining_keys[key] = entry
+                continue
+
+            file_name = item.get("_backup_target_name") or item.get("file_name") or "file"
+            file_size = self._backup_item_size(item)
+            lock_key = self._normalize_openlist_path(f"{target_dir.rstrip('/')}/{file_name}")
+            async with self.autobackup_semaphore:
+                target_lock = await self._acquire_target_lock(lock_key)
+                try:
+                    async with self._create_openlist_client(cfg) as client:
+                        if not await client.ensure_dir(target_dir):
+                            cycles += 1
+                            if cycles < self.MAX_PENDING_RETRY_CYCLES:
+                                updated_entry = dict(entry, retry_cycles=cycles, updated_at=time.time())
+                                remaining_keys[key] = updated_entry
+                            continue
+
+                        existing_files = await self.target.openlist_files_by_name(client, target_dir, refresh=True)
+                        existing = existing_files.get(file_name)
+                        if existing and self.target.existing_entry_matches(existing, file_size):
+                            recovered += 1
+                            continue
+
+                        retry_attempts = self._get_positive_int_config(cfg, "backup_retry_attempts", 3)
+                        retry_delay = self._get_positive_int_config(cfg, "backup_retry_delay", 5, minimum=0)
+                        ok, reason = await self.uploader.upload_group_file_with_retry(
+                            onebot_target,
+                            client,
+                            maybe_int_id(group_id) if group_id else None,
+                            item,
+                            target_dir,
+                            retry_attempts,
+                            retry_delay,
+                            initial_url=item.get("url"),
+                        )
+                        if ok:
+                            recovered += 1
+                            self._invalidate_openlist_cache(cfg, target_dir, user_id or None)
+                        elif not self._is_permanent_group_file_error(reason):
+                            cycles += 1
+                            if cycles < self.MAX_PENDING_RETRY_CYCLES:
+                                remaining_keys[key] = dict(
+                                    entry,
+                                    retry_cycles=cycles,
+                                    last_reason=self._short_backup_fail_reason(reason),
+                                    updated_at=time.time(),
+                                )
+                except Exception as e:
+                    cycles += 1
+                    if cycles < self.MAX_PENDING_RETRY_CYCLES:
+                        remaining_keys[key] = dict(
+                            entry,
+                            retry_cycles=cycles,
+                            last_reason=self._short_backup_fail_reason(e),
+                            updated_at=time.time(),
+                        )
+                finally:
+                    await self._release_target_lock(lock_key, target_lock)
+
+        async with self._pending_queue_lock:
+            latest_entries = self._load_pending_autobackup_items()
+            processed_key_set = {e.get("key") for e in pending_entries}
+            merged = list(remaining_keys.values())
+            for newer in latest_entries:
+                if newer.get("key") not in processed_key_set:
+                    merged.append(newer)
+            self._save_pending_autobackup_items(merged)
+
+        if recovered:
+            logger.info(f"✅ [自动备份巡检] 待补偿队列补传完成: 成功 {recovered} 个，剩余 {len(remaining_keys)} 个")
+        return recovered, len(remaining_keys)
+
+    async def run_autobackup_catchup_once(
+        self,
+        trigger_reason: str = "自动巡检",
+        onebot_target=None,
+    ) -> Dict:
+        """
+        执行一趟静默的自动备份补漏巡检：
+        1. 优先重试本地持久化的失败待补偿队列；
+        2. 逐个扫描已启用自动备份的群聊与显式私聊会话，跳过网盘已存在文件，补齐断线期间漏掉的文件。
+        """
+        if self._patrol_run_lock.locked():
+            return {"skipped_busy": True, "groups_scanned": 0, "privates_scanned": 0, "pending_recovered": 0}
+
+        async with self._patrol_run_lock:
+            global_cfg = self.get_global_config()
+            bot_target = onebot_target or self._resolve_background_onebot_target()
+            pending_recovered, pending_remaining = await self._retry_pending_autobackup_queue(bot_target, global_cfg)
+
+            groups_scanned = 0
+            privates_scanned = 0
+            has_caller = bool(bot_target is not None and get_bot_caller(bot_target))
+            ws_state = self._is_onebot_ws_connected(bot_target) if has_caller else False
+            if not has_caller or ws_state is False:
+                return {
+                    "skipped_busy": False,
+                    "bot_ready": False,
+                    "groups_scanned": 0,
+                    "privates_scanned": 0,
+                    "pending_recovered": pending_recovered,
+                    "pending_remaining": pending_remaining,
+                }
+
+            if self._validate_config(global_cfg):
+                for entry in global_cfg.get("autobackup_groups") or []:
+                    gid = self._autobackup_entry_group_id(entry)
+                    if not gid:
+                        continue
+                    target_path = self._get_autobackup_target_path(global_cfg, gid)
+                    if not target_path or gid in self._autobackup_full_cancel_events:
+                        continue
+                    patrol_cancel = asyncio.Event()
+                    self._patrol_cancel_events[gid] = patrol_cancel
+                    try:
+                        logger.info(f"🔍 [自动备份巡检] ({trigger_reason}) 扫描群 {gid} 漏备份文件 -> {target_path}")
+                        patrol_cfg = dict(global_cfg)
+                        patrol_cfg["backup_skip_existing"] = True
+                        async for _ in self._do_backup_logic(
+                            bot_target,
+                            None,
+                            maybe_int_id(gid),
+                            target_path,
+                            patrol_cfg,
+                            is_auto=True,
+                            cancel_event=patrol_cancel,
+                            cancel_title="自动巡检补漏",
+                            force_skip_existing=True,
+                        ):
+                            pass
+                        groups_scanned += 1
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as e:
+                        logger.warning(f"⚠️ [自动备份巡检] 群 {gid} 补漏扫描异常: {e}")
+                    finally:
+                        if self._patrol_cancel_events.get(gid) is patrol_cancel:
+                            self._patrol_cancel_events.pop(gid, None)
+
+            for entry in global_cfg.get("autobackup_private_users") or []:
+                uid = self._autobackup_entry_group_id(entry)
+                if not uid or uid in ("*", "all"):
+                    continue
+                cancel_key = f"private:{uid}"
+                if cancel_key in self._autobackup_full_cancel_events:
+                    continue
+                target_path = self._get_private_autobackup_target_path(global_cfg, uid)
+                u_cfg = self.get_user_config(uid)
+                if not target_path or not self._validate_config(u_cfg):
+                    continue
+                patrol_cancel = asyncio.Event()
+                self._patrol_cancel_events[cancel_key] = patrol_cancel
+                try:
+                    logger.info(f"🔍 [自动备份巡检] ({trigger_reason}) 扫描私聊 {uid} 漏备份文件 -> {target_path}")
+                    patrol_cfg = dict(u_cfg)
+                    patrol_cfg["backup_skip_existing"] = True
+                    async for _ in self._do_backup_logic(
+                        bot_target,
+                        None,
+                        None,
+                        target_path,
+                        patrol_cfg,
+                        private_user_id=uid,
+                        is_auto=True,
+                        cancel_event=patrol_cancel,
+                        cancel_title="自动巡检补漏",
+                        force_skip_existing=True,
+                    ):
+                        pass
+                    privates_scanned += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(f"⚠️ [自动备份巡检] 私聊 {uid} 补漏扫描异常: {e}")
+                finally:
+                    if self._patrol_cancel_events.get(cancel_key) is patrol_cancel:
+                        self._patrol_cancel_events.pop(cancel_key, None)
+
+            self._startup_catchup_done = True
+            self._last_patrol_time = time.monotonic()
+            return {
+                "skipped_busy": False,
+                "bot_ready": True,
+                "groups_scanned": groups_scanned,
+                "privates_scanned": privates_scanned,
+                "pending_recovered": pending_recovered,
+                "pending_remaining": pending_remaining,
+            }
+
+    async def _autobackup_patrol_loop(self):
+        """后台巡检主循环：处理启动首次补扫、WebSocket 断线重连恢复补扫以及周期性巡检。"""
+        last_ws_connected: Optional[bool] = None
+        try:
+            # 启动初期：若已配置自动备份目标或存在待补偿队列，等待协议端连接就绪后执行一次启动补漏
+            if self._has_autobackup_targets_or_pending():
+                for _ in range(5):
+                    bot_target = self._resolve_background_onebot_target()
+                    ws_state = self._is_onebot_ws_connected(bot_target)
+                    if bot_target is not None and get_bot_caller(bot_target) and ws_state is not False:
+                        res = await self.run_autobackup_catchup_once("启动自动补漏", onebot_target=bot_target)
+                        if res.get("bot_ready"):
+                            last_ws_connected = True if ws_state is None else ws_state
+                            break
+                    await asyncio.sleep(2)
+                else:
+                    # 即使 OneBot 尚未连上，若仅有纯 URL 待补偿项也先尝试一轮
+                    await self._retry_pending_autobackup_queue(None, self.get_global_config())
+
+            while True:
+                self._patrol_wakeup_event.clear()
+                try:
+                    await asyncio.wait_for(self._patrol_wakeup_event.wait(), timeout=self.PATROL_POLL_SECONDS)
+                except asyncio.TimeoutError:
+                    pass
+
+                global_cfg = self.get_global_config()
+                if not self._has_autobackup_targets_or_pending(global_cfg):
+                    continue
+
+                bot_target = self._resolve_background_onebot_target()
+                curr_ws = self._is_onebot_ws_connected(bot_target)
+                reconnected = last_ws_connected is False and curr_ws is True
+                if curr_ws is not None:
+                    last_ws_connected = curr_ws
+
+                now = time.monotonic()
+                manual_reason = self._patrol_manual_reason
+                if manual_reason or reconnected:
+                    if now - self._last_patrol_time >= self.PATROL_RECONNECT_COOLDOWN_SECONDS or self._last_patrol_time == 0.0:
+                        self._patrol_manual_reason = None
+                        reason = manual_reason or "检测到 OneBot 断线重连"
+                        await self.run_autobackup_catchup_once(reason, onebot_target=bot_target)
+                    continue
+
+                interval_min = self._get_size_limit_mb(global_cfg, "autobackup_sync_interval_minutes", 30)
+                if interval_min > 0 and (now - self._last_patrol_time >= interval_min * 60):
+                    await self.run_autobackup_catchup_once("定时巡检补漏", onebot_target=bot_target)
+        except asyncio.CancelledError:
+            return
+        except Exception as e:
+            logger.error(f"❌ [自动备份巡检] 守护协程异常退出: {e}", exc_info=True)
+
     async def handle_group_file_upload(self, event: AstrMessageEvent):
-        """处理群聊文件、私聊离线文件与 QQ 闪传事件（自动备份）"""
+        """处理群聊文件、私聊离线文件与 QQ 闪传事件（自动备份），并监听重连生命周期事件。"""
+        onebot_target = self._resolve_onebot_target(event)
+        message_obj = getattr(event, "message_obj", None)
+        raw_event_data = read_field(message_obj, "raw_message", {})
+        if (
+            read_field(raw_event_data, "post_type") == "meta_event"
+            and read_field(raw_event_data, "meta_event_type") == "lifecycle"
+            and read_field(raw_event_data, "sub_type") == "connect"
+        ):
+            if self._has_autobackup_targets_or_pending():
+                self.trigger_autobackup_catchup("OneBot 生命周期重连")
+            return
+
+        if (
+            not self._startup_catchup_done
+            and self._patrol_task is not None
+            and get_bot_caller(onebot_target)
+            and self._has_autobackup_targets_or_pending()
+        ):
+            self.trigger_autobackup_catchup("首次连接就绪补漏")
+
         file_payloads, flash_payloads = self._extract_autobackup_payloads(event)
         if not file_payloads and not flash_payloads:
             return
@@ -606,10 +1261,10 @@ class BackupService(PluginService):
                     logger.info(f"⏭️ [自动备份] 文件 {file_name} 后缀 {ext} 不在允许范围内，跳过。")
                     continue
 
-            dedup_id = str(file_id) if file_id else f"{file_name}:{file_size}"
-            fingerprint = f"{scope_key}:file:{dedup_id}"
-            if self._is_duplicate_autobackup_event(fingerprint):
-                logger.debug(f"⏭️ [自动备份] 忽略短时间内重复上报的文件事件: {fingerprint}")
+            if self._is_duplicate_file_autobackup_event(scope_key, file_id, file_name, file_size):
+                logger.debug(
+                    f"⏭️ [自动备份] 忽略短时间内重复上报的文件事件: scope={scope_key}, id={file_id}, name={file_name}"
+                )
                 continue
 
             task_user_config = dict(user_config)
@@ -1488,6 +2143,7 @@ class BackupService(PluginService):
                 )
             return
 
+        self._cancel_patrol_for_key(cancel_key)
         cancel_event = asyncio.Event()
         self._autobackup_full_cancel_events[cancel_key] = cancel_event
         self._autobackup_full_meta[cancel_key] = {
@@ -1585,6 +2241,13 @@ class BackupService(PluginService):
                     task_label = f"{meta.get('title', '首次全量备份')}, {status}" if meta.get("task_type") == "manual_full" else status
                     scope_desc = f"私聊 {cancel_key.split(':', 1)[1]}" if str(cancel_key).startswith("private:") else f"群 {cancel_key}"
                     lines.append(f"• {scope_desc} -> {target_path} ({task_label})")
+
+            interval_min = self._get_size_limit_mb(global_cfg, "autobackup_sync_interval_minutes", 30)
+            patrol_desc = f"每 {interval_min} 分钟自动补扫（含启动与重连自动补漏）" if interval_min > 0 else "仅启动与重连自动补漏（定时巡检已关闭）"
+            pending_count = len(self._load_pending_autobackup_items())
+            lines.extend(["", f"🛡️ 断线补漏巡检: {patrol_desc}"])
+            if pending_count:
+                lines.append(f"⏳ 待补偿重试文件: {pending_count} 个")
 
             lines.extend([
                 "",
@@ -1711,7 +2374,7 @@ class BackupService(PluginService):
                 current_target_path = None
                 for entry in entries:
                     if self._autobackup_entry_group_id(entry) == target_id:
-                        raw_p = entry.split(":", 1)[1].strip() if ":" in entry else default_tpl
+                        raw_p = (entry.split(":", 1)[1].strip() if ":" in entry else "") or default_tpl
                         current_target_path = (
                             raw_p if target_id == "*" else self._render_backup_path(raw_p, user_id=target_id)
                         )
@@ -1773,6 +2436,7 @@ class BackupService(PluginService):
                     "📦 正在执行首次全量备份..."
                 )
 
+            self._cancel_patrol_for_key(cancel_key)
             backup_config = self.get_global_config() if scope_type == "group" else self.get_user_config(target_id)
             cancel_event = asyncio.Event()
             self._autobackup_full_cancel_events[cancel_key] = cancel_event
@@ -1819,12 +2483,22 @@ class BackupService(PluginService):
                 yield event.plain_result(self._format_autobackup_usage_tip("禁用自动备份不需要提供路径"))
                 return
 
+            self._cancel_patrol_for_key(cancel_key)
+            has_wildcard_private = (
+                scope_type == "private"
+                and target_id != "*"
+                and any(self._autobackup_entry_group_id(item) in ("*", "all") for item in entries)
+            )
             current_target_path = (
                 self._get_autobackup_target_path(global_cfg, target_id)
                 if scope_type == "group"
-                else self._get_private_autobackup_target_path(global_cfg, target_id)
+                else (None if has_wildcard_private else self._get_private_autobackup_target_path(global_cfg, target_id))
             )
-            new_entries = [item for item in entries if self._autobackup_entry_group_id(item) != target_id]
+            new_entries = [
+                item for item in entries
+                if self._autobackup_entry_group_id(item) != target_id
+                and not (target_id == "*" and self._autobackup_entry_group_id(item) == "all")
+            ]
             removed_local = len(new_entries) < len(entries)
             running_tip = ""
             running_cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
@@ -1834,7 +2508,17 @@ class BackupService(PluginService):
             if removed_local:
                 self.global_config_manager.save_runtime_fields({list_field: new_entries})
             if removed_local or current_target_path:
-                yield event.plain_result(f"✅ {target_label} 自动备份已禁用。{running_tip}")
+                wildcard_note = (
+                    "\n⚠️ 注意：当前仍开启了「全部私聊」自动备份；如需彻底停用请发送 ol autobackup disable private:all"
+                    if has_wildcard_private
+                    else ""
+                )
+                yield event.plain_result(f"✅ {target_label} 自动备份已禁用。{wildcard_note}{running_tip}")
+            elif has_wildcard_private:
+                yield event.plain_result(
+                    f"💡 {target_label} 未单独开启，但当前已开启「全部私聊」自动备份。\n"
+                    f"如需关闭全部私聊自动备份，请发送 ol autobackup disable private:all{running_tip}"
+                )
             else:
                 yield event.plain_result(f"💡 {target_label} 当前未开启自动备份。{running_tip}")
         else:

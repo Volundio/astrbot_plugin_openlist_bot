@@ -62,6 +62,8 @@ class OpenlistPlugin(Star):
         self.user_navigation_state = {}
         self.recent_upload_messages = {}
         self._background_tasks = set()
+        self._cached_onebot_target = None
+        self._last_seen_self_id: Optional[str] = None
         self.upload_service = UploadService(self)
         self.download_service = DownloadService(self)
         self.backup_service = BackupService(self)
@@ -70,7 +72,7 @@ class OpenlistPlugin(Star):
         self.restore_service = RestoreService(self)
         self.preview_service = PreviewService(self)
         self.help_service = HelpService(self)
-        self.autobackup_semaphore = asyncio.Semaphore(2)
+        self.autobackup_semaphore = asyncio.Semaphore(3)
 
     def _spawn_background_task(self, coro) -> asyncio.Task:
         """创建并跟踪后台任务，防止被 GC 提前回收并在插件卸载时安全清理。"""
@@ -322,12 +324,23 @@ class OpenlistPlugin(Star):
             return f"group:{group_id}:user:{user_id}"
         return f"private:user:{user_id}"
 
+    def _remember_onebot_client(self, client_or_event, self_id: Optional[str] = None):
+        if self_id not in (None, ""):
+            self._last_seen_self_id = str(self_id)
+        bot_obj = getattr(client_or_event, "bot", None) or getattr(client_or_event, "client", None) or client_or_event
+        if bot_obj is not None and get_bot_caller(bot_obj):
+            self._cached_onebot_target = OneBotTargetProxy(bot_obj, self_id=self_id or self._last_seen_self_id)
+
     def _resolve_onebot_target(self, event: AstrMessageEvent):
         """解析可用于调用 OneBot API 的目标对象，保留 self_id 兼容多账号反向 WS 与平台实例获取。"""
+        self_id = extract_self_id(event)
+        if self_id not in (None, ""):
+            self._last_seen_self_id = str(self_id)
+
         if get_bot_caller(event):
+            self._remember_onebot_client(event, self_id=self_id)
             return event
 
-        self_id = extract_self_id(event)
         try:
             get_platform_id = getattr(event, "get_platform_id", None)
             get_platform_inst = getattr(self.context, "get_platform_inst", None)
@@ -342,14 +355,57 @@ class OpenlistPlugin(Star):
                         else (getattr(platform, "bot", None) or getattr(platform, "client", None))
                     )
                     if client is not None and get_bot_caller(client):
+                        self._remember_onebot_client(client, self_id=self_id)
                         return OneBotTargetProxy(client, self_id=self_id)
         except Exception as e:
             logger.debug(f"从平台适配器解析 OneBot client 失败: {e}")
 
         bot = getattr(event, "bot", None) or getattr(event, "client", None)
         if bot is not None:
+            self._remember_onebot_client(bot, self_id=self_id)
             return OneBotTargetProxy(bot, self_id=self_id)
         return event
+
+    def _resolve_background_onebot_target(self):
+        """在后台任务（无事件上下文）中获取可用的 OneBot 客户端目标。"""
+        try:
+            platform_mgr = getattr(self.context, "platform_manager", None)
+            insts = None
+            if platform_mgr is not None:
+                get_insts = getattr(platform_mgr, "get_insts", None)
+                insts = get_insts() if callable(get_insts) else getattr(platform_mgr, "platform_insts", None)
+            if isinstance(insts, list):
+                for inst in insts:
+                    get_client = getattr(inst, "get_client", None)
+                    client = (
+                        get_client()
+                        if callable(get_client)
+                        else (getattr(inst, "bot", None) or getattr(inst, "client", None))
+                    )
+                    if client is not None and get_bot_caller(client):
+                        return OneBotTargetProxy(client, self_id=self._last_seen_self_id)
+        except Exception as e:
+            logger.debug(f"后台遍历平台适配器获取 OneBot client 失败: {e}")
+
+        if self._cached_onebot_target is not None and get_bot_caller(self._cached_onebot_target):
+            return self._cached_onebot_target
+        return None
+
+    @staticmethod
+    def _is_onebot_ws_connected(onebot_target) -> Optional[bool]:
+        """若底层为反向 WS 客户端（如 aiocqhttp），探测当前是否有活动连接；未知通信模式返回 None。"""
+        if onebot_target is None or not get_bot_caller(onebot_target):
+            return None
+        bot = getattr(onebot_target, "bot", None) or getattr(onebot_target, "client", None) or onebot_target
+        for api_attr in ("_wsr_api", "api", "_api"):
+            api_obj = getattr(bot, api_attr, None)
+            clients = getattr(api_obj, "_clients", None)
+            if isinstance(clients, dict):
+                return bool(clients)
+            connected_clients = getattr(api_obj, "_connected_clients", None)
+            if isinstance(connected_clients, dict):
+                return bool(connected_clients)
+        return None
 
     async def _get_group_member_role(self, event: AstrMessageEvent, group_id, user_id=None):
         """通过 OneBot 查询指定用户在目标群的角色。"""
@@ -536,6 +592,7 @@ class OpenlistPlugin(Star):
         require_auth = global_cfg.get("require_user_auth", False)
         if not default_url and not require_auth:
             logger.warning("Openlist URL未配置，请使用 ol config set openlist_url <地址> 配置或在WebUI中配置")
+        self.backup_service.start_autobackup_patrol()
 
     def get_user_config_manager(self, user_id: str) -> UserConfigManager:
         """获取用户配置管理器"""
@@ -1384,8 +1441,11 @@ class OpenlistPlugin(Star):
             yield result
 
     async def terminate(self):
-        """插件卸载时执行的清理操作：停止正在执行的首次全量备份并回收后台任务"""
+        """插件卸载时执行的清理操作：停止正在执行的首次全量备份与后台巡检并回收后台任务"""
+        self.backup_service.stop_autobackup_patrol()
         for cancel_evt in list(self.backup_service._autobackup_full_cancel_events.values()):
+            cancel_evt.set()
+        for cancel_evt in list(self.backup_service._patrol_cancel_events.values()):
             cancel_evt.set()
         pending = [t for t in list(self._background_tasks) if not t.done()]
         for task in pending:

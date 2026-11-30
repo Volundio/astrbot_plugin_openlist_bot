@@ -217,6 +217,12 @@
                 "type": "int",
                 "default": 5,
                 "hint": "同一文件两次备份尝试之间的等待时间。"
+            },
+            "autobackup_sync_interval_minutes": {
+                "description": "自动备份巡检补漏间隔(分钟)",
+                "type": "int",
+                "default": 30,
+                "hint": "后台定期扫描已开启自动备份的群聊/私聊并重试失败项，防止断线或重启期间漏备份；设为 0 则关闭定时巡检（仅在启动和重连时补扫）。"
             }
         }
     }

@@ -995,3 +995,252 @@ def test_autobackup_change_path_compatibility_and_empty_group_message():
         await plugin.terminate()
 
     asyncio.run(run())
+
+
+def test_autobackup_bugfixes_cache_safety_dedup_subfolder_and_wildcard_disable(tmp_path):
+    from astrbot.api.message_components import File
+
+    cfg = MockAstrBotConfig({"global_settings": {"default_openlist_url": "http://127.0.0.1:5244", "backup_allowed_extensions": ".pdf,.png,.txt"}})
+    plugin = OpenlistPlugin(Context(), config=cfg)
+    fake_client = FakeOpenlistClient()
+    fake_client.dirs.update({"/backup/group_777", "/backup/group_777/课程讲义"})
+    # 预置同名不同大小冲突文件及已改名备份文件，验证二次判重不会重复覆盖上传
+    fake_client.files_by_dir["/backup/group_777"] = [
+        {"name": "report.pdf", "is_dir": False, "size": 100},
+        {"name": "report [fid_v2].pdf", "is_dir": False, "size": 200},
+    ]
+    plugin._create_openlist_client = lambda _uc: fake_client
+    plugin.global_config_manager.save_runtime_fields({
+        "autobackup_groups": ["777:/backup/group_777"],
+        "autobackup_private_users": ["*:/backup/private_{user_id}"],
+    })
+
+    # 模拟 NapCat 外部共享目录中的原始文件（不在 plugin.data_dir 内）
+    external_cache_dir = tmp_path / "napcat_shared_cache"
+    external_cache_dir.mkdir(parents=True, exist_ok=True)
+    shared_file = external_cache_dir / "共享原件.txt"
+    shared_file.write_bytes(b"hello shared cache")
+
+    async def bot_handler(action, params):
+        if action == "get_group_root_files":
+            return {
+                "files": [],
+                "folders": [{"folder_id": "sub_lecture", "folder_name": "课程讲义"}],
+            }
+        if action == "get_group_files_by_folder" and params.get("folder_id") == "sub_lecture":
+            return {
+                "files": [{"file_id": "/lec_01", "file_name": "第一章.pdf", "file_size": 512}],
+                "folders": [],
+            }
+        if action == "get_group_file_url":
+            return {"url": f"https://group.cdn.qq.com/{params['file_id'].strip('/')}"}
+        return {}
+
+    bot = FakeBot(bot_handler)
+
+    async def run():
+        # 1. File.get_file() 返回外部共享缓存文件时，自动备份成功后不得删除外部原文件
+        comp = File(name="共享原件.txt", file=str(shared_file))
+        comp_evt = AstrMessageEvent(
+            sender_id="2001",
+            self_id="99999",
+            group_id=777,
+            bot=bot,
+            messages=[comp],
+            raw_message={"post_type": "message", "group_id": 777, "user_id": 2001, "self_id": 99999, "message": []},
+        )
+        await plugin.handle_group_file_upload(comp_evt)
+        await asyncio.gather(*list(plugin._background_tasks))
+        assert shared_file.exists() is True
+        assert any(fname == "共享原件.txt" for _, _, fname, _ in fake_client.uploaded_files)
+
+        # 2. data.file 为下载 URL（无 name 字段）+ 后续带斜杠差异的 group_upload 通知：应正确提取文件名并去重仅上传 1 次
+        url_msg_evt = AstrMessageEvent(
+            sender_id="2002",
+            self_id="99999",
+            group_id=777,
+            bot=bot,
+            raw_message={
+                "post_type": "message",
+                "group_id": 777,
+                "user_id": 2002,
+                "self_id": 99999,
+                "message": [{"type": "file", "data": {"file": "https://cdn.qq.com/dl/架构图.png", "file_size": 1024}}],
+            },
+        )
+        slash_notice_evt = AstrMessageEvent(
+            sender_id="2002",
+            self_id="99999",
+            group_id=777,
+            bot=bot,
+            raw_message={
+                "post_type": "notice",
+                "notice_type": "group_upload",
+                "group_id": 777,
+                "user_id": 2002,
+                "self_id": 99999,
+                "file": {"id": "/fid_arch", "name": "架构图.png", "size": 1024, "busid": 102},
+            },
+        )
+        await plugin.handle_group_file_upload(url_msg_evt)
+        await plugin.handle_group_file_upload(slash_notice_evt)
+        await asyncio.gather(*list(plugin._background_tasks))
+        arch_uploads = [u for u in fake_client.uploaded_streams if u[2] == "架构图.png"]
+        assert len(arch_uploads) == 1
+
+        # 3. 上传到群子文件夹 "课程讲义" 的文件应自动定位并保存到 /backup/group_777/课程讲义/第一章.pdf
+        sub_notice_evt = AstrMessageEvent(
+            sender_id="2003",
+            self_id="99999",
+            group_id=777,
+            bot=bot,
+            raw_message={
+                "post_type": "notice",
+                "notice_type": "group_upload",
+                "group_id": 777,
+                "user_id": 2003,
+                "self_id": 99999,
+                "file": {"id": "/lec_01", "name": "第一章.pdf", "size": 512, "busid": 102},
+            },
+        )
+        await plugin.handle_group_file_upload(sub_notice_evt)
+        await asyncio.gather(*list(plugin._background_tasks))
+        assert any(
+            t_dir == "/backup/group_777/课程讲义" and fname == "第一章.pdf"
+            for _, t_dir, fname, _ in fake_client.uploaded_streams
+        )
+
+        # 4. 已存在改名冲突文件 report [fid_v2].pdf (size=200) 再次触发时应直接跳过，不重复上传覆盖
+        before_count = len(fake_client.uploaded_streams)
+        dup_conflict_evt = AstrMessageEvent(
+            sender_id="2004",
+            self_id="99999",
+            group_id=777,
+            bot=bot,
+            raw_message={
+                "post_type": "notice",
+                "notice_type": "group_upload",
+                "group_id": 777,
+                "user_id": 2004,
+                "self_id": 99999,
+                "file": {"id": "/fid_v2", "name": "report.pdf", "size": 200, "busid": 102},
+            },
+        )
+        await plugin.handle_group_file_upload(dup_conflict_evt)
+        await asyncio.gather(*list(plugin._background_tasks))
+        assert len(fake_client.uploaded_streams) == before_count
+
+        # 5. 开启 private:all 后单独 disable 某用户不应谎报“已禁用”
+        admin_evt = AstrMessageEvent(sender_id="1001", is_admin=True, bot=bot)
+        dis_single = await _collect_results(plugin.autobackup_command(admin_evt, "disable", "private:@88888"))
+        assert "未单独开启" in dis_single[0]["text"]
+        assert "private:all" in dis_single[0]["text"]
+
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_autobackup_disconnect_catchup_and_pending_queue_recovery():
+    cfg = MockAstrBotConfig({
+        "global_settings": {
+            "default_openlist_url": "http://127.0.0.1:5244",
+            "backup_retry_attempts": 1,
+            "backup_retry_delay": 0,
+            "autobackup_sync_interval_minutes": 15,
+        }
+    })
+    plugin = OpenlistPlugin(Context(), config=cfg)
+    fake_client = FakeOpenlistClient()
+    fake_client.dirs.add("/backup/group_909")
+    fake_client.files_by_dir["/backup/group_909"] = [
+        {"name": "already_backed_up.txt", "is_dir": False, "size": 128},
+    ]
+    openlist_down = {"down": True}
+    orig_stream = fake_client.upload_url_stream
+
+    async def toggleable_upload(url, target_dir, filename, file_size=None):
+        if openlist_down["down"]:
+            return False
+        return await orig_stream(url, target_dir, filename, file_size)
+
+    fake_client.upload_url_stream = toggleable_upload
+    fake_client.download_url_to_file = AsyncMock(return_value=False)
+    plugin._create_openlist_client = lambda _uc: fake_client
+    plugin.global_config_manager.save_runtime_fields({
+        "autobackup_groups": ["909:/backup/group_909"],
+    })
+
+    async def bot_handler(action, params):
+        if action == "get_group_file_system_info":
+            return {"file_count": 2}
+        if action == "get_group_root_files":
+            return {
+                "files": [
+                    {"file_id": "/old_1", "file_name": "already_backed_up.txt", "file_size": 128},
+                    {"file_id": "/missed_offline_1", "file_name": "断线期间漏传文件.zip", "file_size": 4096},
+                ],
+                "folders": [],
+            }
+        if action == "get_group_msg_history":
+            return {"messages": []}
+        if action == "get_group_file_url":
+            return {"url": f"https://group.cdn.qq.com/909/{params['file_id'].strip('/')}"}
+        return {}
+
+    bot = FakeBot(bot_handler)
+
+    async def run():
+        # 1. OpenList 暂时故障期间收到实时文件，上传失败后应自动写入持久化待补偿队列 autobackup_pending.json
+        transient_evt = AstrMessageEvent(
+            sender_id="3001",
+            self_id="99999",
+            group_id=909,
+            bot=bot,
+            raw_message={
+                "post_type": "notice",
+                "notice_type": "group_upload",
+                "group_id": 909,
+                "user_id": 3001,
+                "self_id": 99999,
+                "file": {"id": "/transient_fail_1", "name": "临时失败待补传.pdf", "size": 2048, "busid": 102},
+            },
+        )
+        await plugin.handle_group_file_upload(transient_evt)
+        await asyncio.gather(*list(plugin._background_tasks))
+        pending_items = plugin.backup_service._load_pending_autobackup_items()
+        assert len(pending_items) == 1
+        assert pending_items[0]["item"]["file_name"] == "临时失败待补传.pdf"
+
+        # 2. OpenList 恢复正常，模拟断线重连后执行补漏巡检：
+        #    - 待补偿队列中的 "临时失败待补传.pdf" 自动补传成功并清空队列
+        #    - 断线期间群内新增的 "断线期间漏传文件.zip" 自动扫描补齐
+        #    - 原本已在网盘的 "already_backed_up.txt" 自动跳过不重复上传
+        openlist_down["down"] = False
+        plugin.backup_service.PATROL_RECONNECT_COOLDOWN_SECONDS = 0
+        await plugin.initialize()
+        connect_meta_evt = AstrMessageEvent(
+            sender_id="",
+            self_id="99999",
+            bot=bot,
+            raw_message={
+                "post_type": "meta_event",
+                "meta_event_type": "lifecycle",
+                "sub_type": "connect",
+                "self_id": 99999,
+            },
+        )
+        await plugin.handle_group_file_upload(connect_meta_evt)
+        res = await plugin.backup_service.run_autobackup_catchup_once("测试重连补漏", onebot_target=bot)
+        assert res["pending_recovered"] == 1
+        assert res["groups_scanned"] == 1
+        assert plugin.backup_service._load_pending_autobackup_items() == []
+
+        uploaded_names = [fname for _, _, fname, _ in fake_client.uploaded_streams]
+        assert "临时失败待补传.pdf" in uploaded_names
+        assert "断线期间漏传文件.zip" in uploaded_names
+        assert "already_backed_up.txt" not in uploaded_names
+
+        await plugin.terminate()
+
+    asyncio.run(run())

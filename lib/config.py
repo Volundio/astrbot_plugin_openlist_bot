@@ -32,6 +32,7 @@ GLOBAL_ONLY_SETTABLE_CONFIG_KEYS = [
     "require_user_auth",
     "autobackup_default_path",
     "private_autobackup_default_path",
+    "autobackup_sync_interval_minutes",
     "default_openlist_url",
     "default_username",
     "default_password",
@@ -48,6 +49,7 @@ INTEGER_CONFIG_RULES = {
     "backup_max_size": (0, None, "backup_max_size 必须大于等于0"),
     "backup_retry_attempts": (1, None, "backup_retry_attempts 必须大于0"),
     "backup_retry_delay": (0, None, "backup_retry_delay 必须大于等于0"),
+    "autobackup_sync_interval_minutes": (0, None, "autobackup_sync_interval_minutes 必须大于等于0 (0表示关闭定时巡检)"),
     "max_download_size": (0, None, "max_download_size 必须大于等于0"),
     "max_upload_size": (0, None, "max_upload_size 必须大于等于0"),
     "upload_retry_attempts": (1, None, "upload_retry_attempts 必须大于0"),
@@ -113,6 +115,7 @@ WEBUI_CONFIG_MAPPING = {
     "backup_skip_existing": "backup_skip_existing",
     "backup_retry_attempts": "backup_retry_attempts",
     "backup_retry_delay": "backup_retry_delay",
+    "autobackup_sync_interval_minutes": "autobackup_sync_interval_minutes",
 }
 
 LOCAL_TO_WEBUI_CONFIG_MAPPING = {
@@ -302,6 +305,7 @@ class GlobalConfigManager:
             "backup_skip_existing": True,
             "backup_retry_attempts": 3,
             "backup_retry_delay": 5,
+            "autobackup_sync_interval_minutes": 30,
         }
 
     def load_raw_file(self) -> Dict:

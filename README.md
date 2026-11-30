@@ -330,7 +330,8 @@ ol restore /backup/folder
 * `ol autobackup enable` 现在是幂等操作：目标群已开启且目标目录不变时只提示当前状态，不会重复执行首次全量备份。
 * 首次开启自动备份，或显式传入不同的 `/目标路径` 更新备份目录时，会执行一次全量备份。
 * 自动备份启用列表只由 `ol autobackup` 指令维护；旧 WebUI `autobackup_groups` 配置只会在升级后一次性迁移，不会反复覆盖指令状态。
-* 后续群文件上传会通过 OneBot `group_upload` 通知、普通消息 `file` 段或 AstrBot `File` 组件触发自动备份；如果事件提供 `file_id`，插件会直接获取群文件下载 URL 并上传。
+* 后续群文件上传会通过 OneBot `group_upload` 通知、普通消息 `file` 段或 AstrBot `File` 组件触发自动备份；如果事件提供 `file_id`，插件会自动定位其所属群文件夹层级（保持与全量备份目录一致）并获取下载 URL 上传。
+* **断线重连与定时自动补漏**：插件在启动就绪、OneBot WebSocket 断线重连恢复以及定时周期（`autobackup_sync_interval_minutes`，默认 30 分钟，`0` 关闭定时）会在后台静默巡检已启用自动备份的群聊/私聊，跳过已存在文件并补齐离线期间漏掉的文件；实时自动备份因临时网络故障失败的条目也会持久化到 `autobackup_pending.json` 自动重试补偿。
 * `ol autobackup cancel [@群号]` 可中途取消 `enable` 触发的首次全量备份。
 * `ol autobackup disable` 只会关闭后续自动备份；如果首次全量备份正在执行，需要另行发送 `cancel`。
 * 自动备份配置需要群主或管理员权限。
@@ -364,6 +365,7 @@ data/plugin_data/openlist/
 ├── temp_preview/               # 文件预览临时目录
 ├── upload_temp/                # 用户上传备用上传临时目录
 ├── backup_temp/                # 群/私聊/闪传备用上传临时目录
+├── autobackup_pending.json     # 自动备份失败待补偿持久化队列（按需生成）
 └── backup_retry/               # 备份失败重试清单
 ```
 
