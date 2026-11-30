@@ -322,6 +322,8 @@ class BackupService(PluginService):
             skipped_parts.append(f"重复 {duplicate_skipped}")
         if skipped_parts:
             lines.append(f"⏭️ 跳过: {'，'.join(skipped_parts)}。")
+        if stats.get("autobackup_reused"):
+            lines.append("🔄 当前群已开启自动备份，直接保存至自动备份目录")
         lines.append(f"📂 目标: {stats.get('target_path', '')}")
         return "\n".join(lines)
 
@@ -423,7 +425,7 @@ class BackupService(PluginService):
                         retry_delay = self._get_positive_int_config(user_config, "backup_retry_delay", 5, minimum=0)
                         if file_url or file_id:
                             success, _ = await self.uploader.upload_group_file_with_retry(
-                                getattr(event, "bot", None),
+                                self._resolve_onebot_target(event),
                                 client,
                                 maybe_int_id(group_id) if group_id else None,
                                 item,
@@ -531,7 +533,7 @@ class BackupService(PluginService):
                                     item["_backup_target_name"] = resolved_name
 
                             ok, _ = await self.uploader.upload_group_file_with_retry(
-                                getattr(event, "bot", None),
+                                self._resolve_onebot_target(event),
                                 client,
                                 maybe_int_id(group_id) if group_id else None,
                                 item,
@@ -664,7 +666,7 @@ class BackupService(PluginService):
     async def _backup_group_files(self, event: AstrMessageEvent, group_id, target_path: str, user_config: Dict):
         """执行群文件备份"""
         async for result in self._do_backup_logic(
-            getattr(event, "bot", None),
+            self._resolve_onebot_target(event),
             event,
             group_id,
             target_path,
@@ -676,7 +678,7 @@ class BackupService(PluginService):
     async def _backup_private_files(self, event: AstrMessageEvent, private_user_id: str, target_path: str, user_config: Dict):
         """执行私聊文件与闪传手动备份"""
         async for result in self._do_backup_logic(
-            getattr(event, "bot", None),
+            self._resolve_onebot_target(event),
             event,
             None,
             target_path,
@@ -686,7 +688,12 @@ class BackupService(PluginService):
         ):
             yield result
 
-    async def _retry_last_backup(self, event: AstrMessageEvent, user_config: Dict):
+    async def _retry_last_backup(
+        self,
+        event: AstrMessageEvent,
+        user_config: Dict,
+        force_skip_existing: bool = False,
+    ):
         """重试最近一次手动备份失败项。"""
         retry_key = self._get_backup_retry_key(event)
         retry_state = self._load_backup_retry_state(retry_key)
@@ -694,11 +701,32 @@ class BackupService(PluginService):
             yield event.plain_result("💡 当前会话没有可重试的备份失败项。")
             return
 
+        effective_config = user_config
+        if not self._validate_config(effective_config) and retry_state.get("used_global_config"):
+            global_cfg = self.get_global_config()
+            if self._validate_config(global_cfg):
+                effective_config = global_cfg
+        if not self._validate_config(effective_config):
+            yield event.plain_result(self._format_usage_tip(
+                "请先配置 OpenList 连接信息",
+                "ol config setup",
+                [
+                    "ol config setup",
+                    "ol config set openlist_url http://127.0.0.1:5244",
+                    "ol config test",
+                ],
+            ))
+            return
+
         scope_type = retry_state.get("scope_type", "group")
         group_id = retry_state.get("group_id")
         private_user_id = retry_state.get("private_user_id")
         target_path = retry_state["target_path"]
         failed_items = retry_state["items"]
+        effective_force_skip = force_skip_existing or bool(retry_state.get("force_skip_existing", False))
+        if effective_force_skip:
+            effective_config = dict(effective_config)
+            effective_config["backup_skip_existing"] = True
 
         if scope_type == "private" or (not group_id and private_user_id):
             sender_id = str(event.get_sender_id())
@@ -716,16 +744,18 @@ class BackupService(PluginService):
             f"📂 目标: {target_path}"
         )
         async for result in self._do_backup_logic(
-            getattr(event, "bot", None),
+            self._resolve_onebot_target(event),
             event,
             group_id,
             target_path,
-            user_config,
+            effective_config,
             private_user_id=private_user_id,
             is_auto=False,
             items_override=failed_items,
             retry_key=retry_key,
             is_retry=True,
+            force_skip_existing=effective_force_skip,
+            used_global_config=bool(retry_state.get("used_global_config", False)),
         ):
             yield result
 
@@ -743,6 +773,9 @@ class BackupService(PluginService):
         is_retry: bool = False,
         cancel_event: Optional[asyncio.Event] = None,
         cancel_title: str = "备份任务",
+        force_skip_existing: bool = False,
+        autobackup_reused: bool = False,
+        used_global_config: bool = False,
     ):
         """核心备份逻辑，支持群文件、私聊文件与闪传的手动和自动备份"""
         cancelled = False
@@ -809,10 +842,28 @@ class BackupService(PluginService):
                 return
             if not scan_result.get("found"):
                 if not is_auto:
-                    yield event.plain_result("❌ 未找到任何群文件、闪传或获取失败。")
+                    scan_error = scan_result.get("error")
+                    reported_count = (scan_result.get("stats") or {}).get("reported_count")
+                    if scan_error:
+                        short_err = self._short_backup_fail_reason(scan_error)
+                        count_tip = f"\n📊 群文件系统统计: {reported_count} 个。" if reported_count else ""
+                        yield event.plain_result(f"❌ 获取群文件列表失败：{short_err}{count_tip}")
+                    elif reported_count and reported_count > 0:
+                        yield event.plain_result(
+                            f"⚠️ 群文件系统统计有 {reported_count} 个文件，但协议端返回列表为空（可能受限于协议端缓存未同步或账号权限）。"
+                        )
+                    elif cancel_title == "首次全量备份":
+                        yield event.plain_result(
+                            f"💡 当前群暂无存量群文件或近期闪传，后续新上传的文件将自动备份至 {target_path}。"
+                        )
+                    else:
+                        yield event.plain_result("💡 当前群暂无可备份的群文件或近期闪传。")
                 return
             filtered_items = scan_result["items"]
             scan_stats = scan_result["stats"]
+
+        if autobackup_reused:
+            scan_stats["autobackup_reused"] = True
 
         if not filtered_items:
             if not is_auto:
@@ -836,7 +887,7 @@ class BackupService(PluginService):
         failed_items = []
         retry_attempts = self._get_positive_int_config(user_config, "backup_retry_attempts", 3)
         retry_delay = self._get_positive_int_config(user_config, "backup_retry_delay", 5, minimum=0)
-        skip_existing = self._get_bool_config(user_config, "backup_skip_existing", True)
+        skip_existing = True if force_skip_existing else self._get_bool_config(user_config, "backup_skip_existing", True)
         existing_cache = {}
         existing_cache_lock = asyncio.Lock()
 
@@ -853,7 +904,7 @@ class BackupService(PluginService):
                 target_dir = target_dir or "/"
                 async with existing_cache_lock:
                     dir_map = existing_cache.setdefault(target_dir, {})
-                    dir_map[fname] = {"name": fname, "size": fsize or 0}
+                    dir_map[fname] = {"name": fname, "size": fsize if fsize is not None else 1}
 
             async def refresh_existing_files(target_dir: str) -> Dict[str, Dict]:
                 target_dir = target_dir or "/"
@@ -973,6 +1024,16 @@ class BackupService(PluginService):
                                 return
 
                     resolved_name = self.target.resolve_target_name(existing_files, file_name, item)
+                    resolved_existing = existing_files.get(resolved_name)
+                    if (
+                        can_check_existing
+                        and resolved_existing
+                        and self.target.existing_entry_matches(resolved_existing, item_size)
+                    ):
+                        skipped_count += 1
+                        logger.info(f"⏭️ [备份] 跳过已存在文件: {target_dir}/{resolved_name}")
+                        return
+
                     if resolved_name != file_name:
                         item = dict(item)
                         item["_backup_target_name"] = resolved_name
@@ -980,16 +1041,6 @@ class BackupService(PluginService):
                         file_name = resolved_name
 
                     if should_cancel():
-                        return
-
-                    resolved_existing = existing_files.get(file_name)
-                    if (
-                        can_check_existing
-                        and resolved_existing
-                        and self.target.existing_entry_matches(resolved_existing, item_size)
-                    ):
-                        skipped_count += 1
-                        logger.info(f"⏭️ [备份] 跳过已存在文件: {target_dir}/{file_name}")
                         return
 
                     up_res, reason = await self.uploader.upload_group_file_with_retry(
@@ -1109,6 +1160,8 @@ class BackupService(PluginService):
                             "private_user_id": private_user_id,
                             "target_path": target_path,
                             "items": failed_items,
+                            "force_skip_existing": bool(force_skip_existing),
+                            "used_global_config": bool(used_global_config),
                             "timestamp": time.time(),
                         },
                     )
@@ -1158,6 +1211,24 @@ class BackupService(PluginService):
         """群聊文件、私聊文件或闪传手动备份到 Openlist"""
         user_id = str(event.get_sender_id())
         user_config = self.get_user_config(user_id)
+
+        path_or_group = (path_or_group or "").strip()
+        group_or_path = (group_or_path or "").strip()
+        full_tokens = ("full", "fullbackup", "全量", "全量备份", "完整备份", "同步备份")
+        if path_or_group.lower() in full_tokens:
+            async for result in self.fullbackup_command(event, group_or_path):
+                yield result
+            return
+        if group_or_path.lower() in full_tokens:
+            async for result in self.fullbackup_command(event, path_or_group):
+                yield result
+            return
+
+        if path_or_group.lower() in ("retry", "重试") or group_or_path.lower() in ("retry", "重试"):
+            async for result in self._retry_last_backup(event, user_config):
+                yield result
+            return
+
         if not self._validate_config(user_config):
             yield event.plain_result(self._format_usage_tip(
                 "请先配置 OpenList 连接信息",
@@ -1168,13 +1239,6 @@ class BackupService(PluginService):
                     "ol config test",
                 ],
             ))
-            return
-
-        path_or_group = (path_or_group or "").strip()
-        group_or_path = (group_or_path or "").strip()
-        if path_or_group.lower() in ("retry", "重试") or group_or_path.lower() in ("retry", "重试"):
-            async for result in self._retry_last_backup(event, user_config):
-                yield result
             return
 
         target_path_arg = None
@@ -1254,12 +1318,218 @@ class BackupService(PluginService):
             async for result in self._backup_private_files(event, user_id, target_path, user_config):
                 yield result
 
+    async def fullbackup_command(self, event: AstrMessageEvent, arg1: str = "", arg2: str = ""):
+        """手动执行一趟当前群聊（或指定群聊）的全量备份并跳过重复文件；若群已开启自动备份则直接保存到自动备份目录。"""
+        sender_id = str(event.get_sender_id())
+        global_cfg = self.get_global_config()
+        user_config = self.get_user_config(sender_id)
+
+        arg1 = (arg1 or "").strip()
+        arg2 = (arg2 or "").strip()
+        cancel_actions = ("cancel", "stop", "取消", "停止")
+        retry_actions = ("retry", "重试")
+
+        if arg1.lower() in retry_actions or arg2.lower() in retry_actions:
+            async for result in self._retry_last_backup(event, user_config, force_skip_existing=True):
+                yield result
+            return
+
+        if arg1.lower() in cancel_actions or arg2.lower() in cancel_actions:
+            other_arg = arg2 if arg1.lower() in cancel_actions else arg1
+            target_gid = None
+            if other_arg:
+                if other_arg.startswith("/"):
+                    yield event.plain_result(self._format_fullbackup_usage_tip("取消全量备份不需要提供路径"))
+                    return
+                scope, tid, err = self._parse_scope_target_token(other_arg)
+                if err:
+                    yield event.plain_result(self._format_fullbackup_usage_tip(err))
+                    return
+                if scope != "group" or not tid or not tid.isdigit():
+                    yield event.plain_result(self._format_fullbackup_usage_tip("取消全量备份仅支持 @群号"))
+                    return
+                target_gid = tid
+            else:
+                event_group_id = self._get_event_group_id(event)
+                if event_group_id in (None, ""):
+                    yield event.plain_result(
+                        self._format_fullbackup_usage_tip("私聊中取消群全量备份请指定 @群号")
+                    )
+                    return
+                target_gid = str(event_group_id)
+
+            if await self._deny_if_no_target_group_permission(event, target_gid, "取消全量备份"):
+                yield event.plain_result("❌ 权限不足：无法取消目标群的全量备份任务。")
+                return
+
+            cancel_key = str(target_gid)
+            cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
+            meta = self._autobackup_full_meta.get(cancel_key, {})
+            task_title = meta.get("title", "首次全量备份")
+            if not cancel_event:
+                yield event.plain_result(f"💡 群 {target_gid} 当前没有正在执行的全量备份任务。")
+                return
+
+            is_manual_task = meta.get("task_type") == "manual_full"
+            if not is_manual_task and not self._is_event_admin(event):
+                yield event.plain_result("❌ 权限不足：首次全量备份仅限群主或管理员取消。")
+                return
+            if is_manual_task and str(meta.get("starter_id", "")) != sender_id and not self._is_event_admin(event):
+                yield event.plain_result("❌ 权限不足：只能由发起人、群主或管理员取消当前全量备份任务。")
+                return
+
+            if cancel_event.is_set():
+                yield event.plain_result(f"💡 群 {target_gid} 的{task_title}正在取消中，请稍候。")
+                return
+            cancel_event.set()
+            target_line = f"\n📂 目标: {meta.get('target_path')}" if meta.get("target_path") else ""
+            yield event.plain_result(
+                f"🛑 已请求取消群 {target_gid} 的{task_title}。"
+                f"{target_line}\n"
+                "正在停止未完成的上传任务，请稍候。"
+            )
+            return
+
+        target_path_arg = None
+        explicit_group_id = None
+        for arg in (arg1, arg2):
+            if not arg:
+                continue
+            if arg.startswith("/"):
+                target_path_arg = arg
+            else:
+                scope, tid, err = self._parse_scope_target_token(arg)
+                if err:
+                    yield event.plain_result(self._format_fullbackup_usage_tip(err))
+                    return
+                if scope != "group":
+                    yield event.plain_result(
+                        self._format_fullbackup_usage_tip("全量备份指令仅用于群聊全量备份；私聊备份请使用 ol backup")
+                    )
+                    return
+                if not tid or not tid.isdigit():
+                    yield event.plain_result(self._format_fullbackup_usage_tip(f"无效的群号格式：@{tid}"))
+                    return
+                explicit_group_id = int(tid)
+
+        if explicit_group_id is not None:
+            target_group_id = explicit_group_id
+            if await self._deny_if_no_target_group_permission(event, target_group_id, "手动全量备份"):
+                yield event.plain_result(self._format_usage_tip(
+                    "权限不足：无法备份目标群",
+                    "ol fullbackup [@群号] [/OpenList目标路径]",
+                    [
+                        "ol fullbackup",
+                        "ol fullbackup @123456",
+                    ],
+                    "只能备份当前群，或由目标群群主/管理员指定 @群号。",
+                ))
+                return
+        else:
+            event_group_id = self._get_event_group_id(event)
+            if event_group_id in (None, ""):
+                yield event.plain_result(
+                    self._format_fullbackup_usage_tip("请在群聊中发送该指令，或通过 @群号 指定目标群聊")
+                )
+                return
+            target_group_id = maybe_int_id(event_group_id)
+
+        gid_str = str(target_group_id)
+        autobackup_target = self._get_autobackup_target_path(global_cfg, gid_str)
+        used_global_config = False
+
+        if autobackup_target and target_path_arg is None:
+            target_path = autobackup_target
+            using_autobackup_dir = True
+            if self._validate_config(global_cfg):
+                base_config = global_cfg
+                used_global_config = True
+            else:
+                base_config = user_config
+        else:
+            base_config = user_config
+            target_path = self._render_backup_path(
+                target_path_arg or base_config.get("backup_default_path", "/backup/group_{group_id}"),
+                group_id=target_group_id,
+                user_id=sender_id,
+            )
+            using_autobackup_dir = bool(autobackup_target and target_path == autobackup_target)
+
+        if not self._validate_config(base_config):
+            yield event.plain_result(self._format_usage_tip(
+                "请先配置 OpenList 连接信息",
+                "ol config setup",
+                [
+                    "ol config setup",
+                    "ol config set openlist_url http://127.0.0.1:5244",
+                    "ol config test",
+                ],
+            ))
+            return
+
+        effective_config = dict(base_config)
+        effective_config["backup_skip_existing"] = True
+
+        cancel_key = gid_str
+        running_cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
+        if running_cancel_event:
+            running_meta = self._autobackup_full_meta.get(cancel_key, {})
+            running_title = running_meta.get("title", "首次全量备份")
+            if running_cancel_event.is_set():
+                yield event.plain_result(f"💡 群 {target_group_id} 的{running_title}正在取消中，请稍候再试。")
+            else:
+                is_current_group = str(self._get_event_group_id(event) or "") == gid_str
+                cancel_cmd = "ol fullbackup cancel" if running_meta.get("task_type") == "manual_full" else "ol autobackup cancel"
+                cancel_suffix = "" if is_current_group else f" @{target_group_id}"
+                target_line = f"\n📂 目标: {running_meta.get('target_path')}" if running_meta.get("target_path") else ""
+                yield event.plain_result(
+                    f"💡 群 {target_group_id} 当前已有{running_title}正在执行。{target_line}\n"
+                    f"如需停止，请发送 {cancel_cmd}{cancel_suffix}"
+                )
+            return
+
+        cancel_event = asyncio.Event()
+        self._autobackup_full_cancel_events[cancel_key] = cancel_event
+        self._autobackup_full_meta[cancel_key] = {
+            "target_path": target_path,
+            "started_at": time.time(),
+            "task_type": "manual_full",
+            "title": "全量备份",
+            "starter_id": sender_id,
+        }
+        try:
+            async for result in self._do_backup_logic(
+                self._resolve_onebot_target(event),
+                event,
+                target_group_id,
+                target_path,
+                effective_config,
+                is_auto=False,
+                retry_key=self._get_backup_retry_key(event),
+                cancel_event=cancel_event,
+                cancel_title="全量备份",
+                force_skip_existing=True,
+                autobackup_reused=using_autobackup_dir,
+                used_global_config=used_global_config,
+            ):
+                yield result
+        finally:
+            if self._autobackup_full_cancel_events.get(cancel_key) is cancel_event:
+                self._autobackup_full_cancel_events.pop(cancel_key, None)
+                self._autobackup_full_meta.pop(cancel_key, None)
+
     async def autobackup_command(self, event: AstrMessageEvent, action: str = "show", target_or_group: str = "", path_or_group: str = ""):
         """配置群聊或私聊自动备份"""
         global_cfg = self.get_global_config()
         sender_id = str(event.get_sender_id())
         action = (action or "show").lower()
         cancel_actions = ("cancel", "stop", "取消", "停止")
+        run_actions = ("run", "sync", "full", "now", "once", "立即", "全量", "全量备份", "同步")
+
+        if action in run_actions:
+            async for result in self.fullbackup_command(event, target_or_group, path_or_group):
+                yield result
+            return
 
         if action in ("show", "status", "list", "状态", "列表"):
             if not self._is_event_admin(event) and not bool(global_cfg.get("require_user_auth", False)):
@@ -1307,13 +1577,14 @@ class BackupService(PluginService):
                     lines.append(f"• {label} -> {path_str}")
 
             if self._autobackup_full_meta:
-                lines.extend(["", "正在执行首次全量备份:"])
+                lines.extend(["", "正在执行全量备份:"])
                 for cancel_key, meta in self._autobackup_full_meta.items():
                     cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
                     status = "取消中" if cancel_event and cancel_event.is_set() else "运行中"
                     target_path = meta.get("target_path", "")
+                    task_label = f"{meta.get('title', '首次全量备份')}, {status}" if meta.get("task_type") == "manual_full" else status
                     scope_desc = f"私聊 {cancel_key.split(':', 1)[1]}" if str(cancel_key).startswith("private:") else f"群 {cancel_key}"
-                    lines.append(f"• {scope_desc} -> {target_path} ({status})")
+                    lines.append(f"• {scope_desc} -> {target_path} ({task_label})")
 
             lines.extend([
                 "",
@@ -1394,20 +1665,21 @@ class BackupService(PluginService):
 
         if action in cancel_actions:
             if target_path:
-                yield event.plain_result(self._format_autobackup_usage_tip("取消首次全量备份不需要提供路径"))
+                yield event.plain_result(self._format_autobackup_usage_tip("取消全量备份不需要提供路径"))
                 return
             cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
+            meta = self._autobackup_full_meta.get(cancel_key, {})
+            task_title = meta.get("title", "首次全量备份")
             if not cancel_event:
                 yield event.plain_result(f"💡 {target_label} 当前没有正在执行的首次全量备份。")
                 return
             if cancel_event.is_set():
-                yield event.plain_result(f"💡 {target_label} 的首次全量备份正在取消中，请稍候。")
+                yield event.plain_result(f"💡 {target_label} 的{task_title}正在取消中，请稍候。")
                 return
             cancel_event.set()
-            meta = self._autobackup_full_meta.get(cancel_key, {})
             target_line = f"\n📂 目标: {meta.get('target_path')}" if meta.get("target_path") else ""
             yield event.plain_result(
-                f"🛑 已请求取消 {target_label} 的首次全量备份。"
+                f"🛑 已请求取消 {target_label} 的{task_title}。"
                 f"{target_line}\n"
                 f"正在停止未完成的上传任务，请稍候。"
             )
@@ -1447,29 +1719,31 @@ class BackupService(PluginService):
 
             running_cancel_event = self._autobackup_full_cancel_events.get(cancel_key)
             if running_cancel_event:
+                running_title = self._autobackup_full_meta.get(cancel_key, {}).get("title", "首次全量备份")
                 if running_cancel_event.is_set():
-                    yield event.plain_result(f"💡 {target_label} 的首次全量备份正在取消中，请稍候再重新开启。")
+                    yield event.plain_result(f"💡 {target_label} 的{running_title}正在取消中，请稍候再重新开启。")
                 else:
                     cancel_arg = f"@{target_id}" if scope_type == "group" else f"private:@{target_id}"
                     yield event.plain_result(
-                        f"💡 {target_label} 的首次全量备份正在执行。\n"
+                        f"💡 {target_label} 的{running_title}正在执行。\n"
                         f"如需停止，请发送 ol autobackup cancel {cancel_arg}"
                     )
                 return
 
             if current_target_path:
+                manual_hint = "\n如需手动执行一趟全量备份，请发送 ol fullbackup。" if scope_type == "group" else ""
                 if current_target_path == requested_target_path:
                     yield event.plain_result(
                         f"💡 {target_label} 自动备份已开启。\n"
                         f"📂 目标: {current_target_path}\n"
-                        "不会重复执行首次全量备份。"
+                        f"不会重复执行首次全量备份。{manual_hint}"
                     )
                     return
                 if not target_path_was_provided:
                     yield event.plain_result(
                         f"💡 {target_label} 自动备份已开启。\n"
                         f"📂 当前目标: {current_target_path}\n"
-                        "未提供新的 OpenList 路径，已保持现有配置，不会重复执行首次全量备份。"
+                        f"未提供新的 OpenList 路径，已保持现有配置，不会重复执行首次全量备份。{manual_hint}"
                     )
                     return
 
@@ -1509,7 +1783,7 @@ class BackupService(PluginService):
             try:
                 if scope_type == "group":
                     async for result in self._do_backup_logic(
-                        getattr(event, "bot", None),
+                        self._resolve_onebot_target(event),
                         event,
                         maybe_int_id(target_id),
                         target_path,
@@ -1518,11 +1792,12 @@ class BackupService(PluginService):
                         retry_key=self._get_backup_retry_key(event),
                         cancel_event=cancel_event,
                         cancel_title="首次全量备份",
+                        used_global_config=True,
                     ):
                         yield result
                 else:
                     async for result in self._do_backup_logic(
-                        getattr(event, "bot", None),
+                        self._resolve_onebot_target(event),
                         event,
                         None,
                         target_path,

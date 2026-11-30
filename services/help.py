@@ -59,10 +59,16 @@ class HelpService(PluginService):
    - 群聊中默认递归备份当前群文件与近期闪传；私聊中默认备份当前私聊文件与闪传。
    - 示例: `ol backup` / `ol backup /群备份 @123456` / `ol backup retry`
 
-🔄 `ol autobackup <show|enable|disable|cancel> [@群号|private:@QQ号] [/路径]`
+🗂️ `ol fullbackup [@群号] [/目标路径]`（别名: `网盘 全量备份` / `同步备份`）
+   - 手动执行一趟当前群聊的全量备份，并自动跳过重复文件。
+   - 若当前群已开启自动备份，不传路径时将直接保存到自动备份目录并跳过重复文件。
+   - 示例: `ol fullbackup` / `网盘 全量备份` / `ol fullbackup cancel`
+
+🔄 `ol autobackup <show|enable|disable|cancel|run> [@群号|private:@QQ号] [/路径]`
    - 配置群聊或私聊自动备份（支持群文件、私聊离线文件、QQ 闪传自动入盘）。
    - 群聊开启: `ol autobackup enable` 或 `ol autobackup enable @123456 /backup`
    - 私聊开启: 在私聊发 `ol autobackup enable` 或管理员发 `ol autobackup enable private:@987654 /backup`
+   - 手动补跑全量备份: `ol fullbackup` 或 `ol autobackup run`
    - 取消首次全量备份: `ol autobackup cancel [@群号|private:@QQ号]`
 
 🚚 `ol restore <路径> [@群号]`

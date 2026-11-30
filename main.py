@@ -23,7 +23,14 @@ from .lib.config import (
     GlobalConfigManager,
     UserConfigManager,
 )
-from .lib.onebot_files import maybe_int_id, sanitize_remote_filename
+from .lib.onebot_files import (
+    OneBotTargetProxy,
+    call_onebot_action,
+    extract_self_id,
+    get_bot_caller,
+    maybe_int_id,
+    sanitize_remote_filename,
+)
 from .services import (
     BackupService,
     BrowseService,
@@ -315,16 +322,44 @@ class OpenlistPlugin(Star):
             return f"group:{group_id}:user:{user_id}"
         return f"private:user:{user_id}"
 
+    def _resolve_onebot_target(self, event: AstrMessageEvent):
+        """解析可用于调用 OneBot API 的目标对象，保留 self_id 兼容多账号反向 WS 与平台实例获取。"""
+        if get_bot_caller(event):
+            return event
+
+        self_id = extract_self_id(event)
+        try:
+            get_platform_id = getattr(event, "get_platform_id", None)
+            get_platform_inst = getattr(self.context, "get_platform_inst", None)
+            if callable(get_platform_id) and callable(get_platform_inst):
+                platform_id = get_platform_id()
+                platform = get_platform_inst(platform_id) if platform_id else None
+                if platform is not None:
+                    get_client = getattr(platform, "get_client", None)
+                    client = (
+                        get_client()
+                        if callable(get_client)
+                        else (getattr(platform, "bot", None) or getattr(platform, "client", None))
+                    )
+                    if client is not None and get_bot_caller(client):
+                        return OneBotTargetProxy(client, self_id=self_id)
+        except Exception as e:
+            logger.debug(f"从平台适配器解析 OneBot client 失败: {e}")
+
+        bot = getattr(event, "bot", None) or getattr(event, "client", None)
+        if bot is not None:
+            return OneBotTargetProxy(bot, self_id=self_id)
+        return event
+
     async def _get_group_member_role(self, event: AstrMessageEvent, group_id, user_id=None):
         """通过 OneBot 查询指定用户在目标群的角色。"""
         user_id = user_id or event.get_sender_id()
-        bot = getattr(event, "bot", None)
-        api = getattr(bot, "api", None)
-        call_action = getattr(api, "call_action", None)
-        if not callable(call_action):
+        target = self._resolve_onebot_target(event)
+        if not get_bot_caller(target):
             return None
         try:
-            member_info = await call_action(
+            member_info = await call_onebot_action(
+                target,
                 "get_group_member_info",
                 group_id=maybe_int_id(group_id),
                 user_id=maybe_int_id(user_id),
@@ -334,8 +369,6 @@ class OpenlistPlugin(Star):
             logger.warning(f"查询目标群成员权限失败: group={group_id}, user={user_id}, err={e}")
             return None
 
-        if isinstance(member_info, dict) and "data" in member_info and "retcode" in member_info:
-            member_info = member_info.get("data")
         if not isinstance(member_info, dict):
             return None
         return member_info.get("role") or member_info.get("permission")
@@ -846,16 +879,32 @@ class OpenlistPlugin(Star):
             "群聊默认备份当前群文件及最近闪传；私聊不带 @群号 时备份当前私聊文件及闪传。",
         )
 
+    def _format_fullbackup_usage_tip(self, title: str = "全量备份指令用法错误") -> str:
+        """生成手动群聊全量备份命令提示。"""
+        return self._format_usage_tip(
+            title,
+            "ol fullbackup [@群号] [/OpenList目标路径] 或 ol fullbackup <cancel|retry>",
+            [
+                "ol fullbackup",
+                "网盘 全量备份",
+                "ol fullbackup @123456",
+                "ol fullbackup cancel",
+                "ol fullbackup retry",
+            ],
+            "自动跳过重复文件；若当前群已开启自动备份，未指定路径时将直接保存到该群的自动备份目录。",
+        )
+
     def _format_autobackup_usage_tip(self, title: str = "自动备份指令用法错误") -> str:
         """生成自动备份命令提示。"""
         return self._format_usage_tip(
             title,
-            "ol autobackup <show|enable|disable|cancel> [@群号|private:@QQ号] [/OpenList目标路径]",
+            "ol autobackup <show|enable|disable|cancel|run> [@群号|private:@QQ号] [/OpenList目标路径]",
             [
                 "ol autobackup show",
                 "ol autobackup enable",
                 "ol autobackup enable @123456 /backup/group_123456",
                 "ol autobackup enable private:@987654 /backup/private_987654",
+                "ol autobackup run",
                 "ol autobackup disable @123456",
                 "ol autobackup cancel @123456",
             ],
@@ -1264,6 +1313,17 @@ class OpenlistPlugin(Star):
           ol backup @123456 /backup/group_123456
         """
         async for result in self.backup_service.backup_command(event, path, group):
+            yield result
+
+    @openlist_group.command("fullbackup", alias=["全量备份", "完整备份", "同步备份"])
+    async def fullbackup_command(self, event: AstrMessageEvent, arg1: str = "", arg2: str = ""):
+        """手动执行一趟当前群聊的全量备份并跳过重复文件（已开启自动备份的群直接保存至自动备份目录）。
+        示例：
+          ol fullbackup
+          网盘 全量备份
+          ol fullbackup cancel
+        """
+        async for result in self.backup_service.fullbackup_command(event, arg1, arg2):
             yield result
 
     @openlist_group.command("autobackup", alias="自动备份")

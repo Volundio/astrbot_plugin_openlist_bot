@@ -177,7 +177,8 @@ ol config set backup_retry_delay 5
 | `ol info` | `网盘 信息` | `ol info /path/file` | 查看文件/目录详细信息 |
 | `ol download` | `网盘 下载` | `ol download 1` | 直接下载文件并发送 |
 | `ol upload` | `网盘 上传` | `ol upload /path` | 上传最近附件消息中的图片、视频或文件 |
-| `ol backup` | `网盘 备份` | `ol backup /path @群号` | 手动备份群文件 |
+| `ol backup` | `网盘 备份` | `ol backup /path @群号` | 手动备份群文件或私聊文件 |
+| `ol fullbackup` | `网盘 全量备份`, `网盘 同步备份` | `ol fullbackup` | 手动执行当前群聊全量备份并跳过重复文件（自动复用自动备份目录） |
 | `ol autobackup` | `网盘 自动备份` | `ol autobackup enable` | 配置自动备份，支持取消首次全量备份 |
 | `ol restore` | `网盘 恢复` | `ol restore /path @群号` | 从网盘恢复文件 |
 | `ol preview` | `网盘 预览` | `ol preview 1` | 预览文本或压缩包 |
@@ -287,6 +288,12 @@ ol backup @123456789 /backup/group_files
 ol backup /my_backup
 ol backup
 
+# 手动执行一趟当前群聊的全量备份并强制跳过重复文件
+# 若当前群已开启自动备份，直接保存在该群自动备份文件夹内并跳过重复文件
+ol fullbackup
+网盘 全量备份
+ol fullbackup cancel
+
 # 只重试上次备份失败的文件（兼容群聊、私聊与闪传失败项）
 ol backup retry
 
@@ -309,6 +316,7 @@ ol restore /backup/folder
 说明：
 
 * `ol backup` 未指定路径时使用 `backup_default_path`。
+* `ol fullbackup`（`网盘 全量备份` / `网盘 同步备份`）用于手动执行一趟当前群聊的全量备份，并始终跳过重复文件；若目标群已开启自动备份，未显式传入 `/目标路径` 时会直接保存在该群配置的自动备份文件夹内（也可使用 `ol autobackup run` 或 `ol backup full` 触发，使用 `ol fullbackup cancel` 中途取消）。
 * `ol backup` 支持 `@群号` 和 `/目标路径` 两个参数，顺序不限。
 * `backup_default_path`、`autobackup_default_path` 支持 `{group_id}`、`{gid}`、`{group}` 占位符。
 * 开始上传前会先检查并创建本轮备份涉及的 OpenList 目标目录。

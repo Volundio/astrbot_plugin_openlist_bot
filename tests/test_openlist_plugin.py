@@ -762,3 +762,236 @@ def test_private_autobackup_command_and_info_by_number():
         await plugin.terminate()
 
     asyncio.run(run())
+
+
+def test_fullbackup_regular_and_autobackup_group_skips_duplicates():
+    cfg = MockAstrBotConfig({
+        "global_settings": {
+            "default_openlist_url": "http://127.0.0.1:5244",
+            "backup_default_path": "/manual_backup/group_{group_id}",
+            # 显式关闭全局 backup_skip_existing，验证 ol fullbackup 仍强制跳过重复文件
+            "backup_skip_existing": False,
+        }
+    })
+    plugin = OpenlistPlugin(Context(), config=cfg)
+    fake_client = FakeOpenlistClient()
+    plugin._create_openlist_client = lambda _uc: fake_client
+
+    # 开启群 222333 的自动备份到自定义目录 /auto_custom/group_222333，并预置一个已备份文件
+    plugin.global_config_manager.save_runtime_fields({
+        "autobackup_groups": ["222333:/auto_custom/group_222333"],
+    })
+    fake_client.dirs.add("/auto_custom")
+    fake_client.dirs.add("/auto_custom/group_222333")
+    fake_client.files_by_dir["/auto_custom/group_222333"] = [
+        {"name": "existing.pdf", "is_dir": False, "size": 1024},
+    ]
+
+    group_files_map = {
+        111222: [
+            {"file_id": "/f1", "file_name": "doc1.txt", "file_size": 512, "busid": 102},
+            # 同目录同名同大小重复记录，扫描阶段应去重
+            {"file_id": "/f1_dup", "file_name": "doc1.txt", "file_size": 512, "busid": 102},
+            {"file_id": "/f2", "file_name": "slide.pptx", "file_size": 2048, "busid": 102},
+        ],
+        222333: [
+            {"file_id": "/a1", "file_name": "existing.pdf", "file_size": 1024, "busid": 102},
+            {"file_id": "/a2", "file_name": "missed_while_offline.zip", "file_size": 4096, "busid": 102},
+        ],
+    }
+
+    async def bot_handler(action, params):
+        gid = int(params.get("group_id", 0))
+        if action == "get_group_file_system_info":
+            return {"file_count": len(group_files_map.get(gid, []))}
+        if action == "get_group_root_files":
+            return {"files": list(group_files_map.get(gid, [])), "folders": []}
+        if action == "get_group_msg_history":
+            return {"messages": []}
+        if action == "get_group_file_url":
+            return {"url": f"https://group.cdn.qq.com/{gid}/{params['file_id'].strip('/')}"}
+        return {}
+
+    bot = FakeBot(bot_handler)
+
+    async def run():
+        # 1. 未开启自动备份的普通群 111222 执行 ol fullbackup：保存到 backup_default_path 并跳过重复项
+        evt_normal = AstrMessageEvent(sender_id="3001", group_id=111222, bot=bot)
+        res1 = await _collect_results(plugin.fullbackup_command(evt_normal))
+        assert "跳过: 重复 1" in res1[0]["text"]
+        assert "/manual_backup/group_111222" in res1[-1]["text"]
+        assert "总计 2, 成功 2, 跳过 0, 失败 0" in res1[-1]["text"]
+
+        # 再次在群 111222 执行 ol fullbackup（即使 backup_skip_existing=False 也必须跳过已存在文件）
+        res1_again = await _collect_results(plugin.fullbackup_command(evt_normal))
+        assert "总计 2, 成功 0, 跳过 2, 失败 0" in res1_again[-1]["text"]
+        assert len(fake_client.uploaded_streams) == 2
+
+        # 2. 已开启自动备份的群 222333 执行 ol fullbackup：直接保存到自动备份目录 /auto_custom/group_222333 并跳过 existing.pdf
+        evt_auto = AstrMessageEvent(sender_id="3002", group_id=222333, bot=bot)
+        res2 = await _collect_results(plugin.fullbackup_command(evt_auto))
+        assert "直接保存至自动备份目录" in res2[0]["text"]
+        assert "/auto_custom/group_222333" in res2[-1]["text"]
+        assert "总计 2, 成功 1, 跳过 1, 失败 0" in res2[-1]["text"]
+        assert fake_client.uploaded_streams[-1][1:] == (
+            "/auto_custom/group_222333",
+            "missed_while_offline.zip",
+            4096,
+        )
+
+        # 3. 通过 ol autobackup run 与 ol backup full 再次执行，全部跳过已存在文件
+        res3 = await _collect_results(plugin.autobackup_command(evt_auto, "run"))
+        assert "总计 2, 成功 0, 跳过 2, 失败 0" in res3[-1]["text"]
+        res4 = await _collect_results(plugin.backup_command(evt_auto, "full"))
+        assert "总计 2, 成功 0, 跳过 2, 失败 0" in res4[-1]["text"]
+        assert len(fake_client.uploaded_streams) == 3
+
+        # 4. 私聊未指定 @群号 时应拒绝并给出提示
+        priv_evt = AstrMessageEvent(sender_id="3001", bot=bot)
+        priv_res = await _collect_results(plugin.fullbackup_command(priv_evt))
+        assert "请在群聊中发送该指令" in priv_res[0]["text"]
+
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_fullbackup_concurrency_guard_and_cancel():
+    cfg = MockAstrBotConfig({"global_settings": {"default_openlist_url": "http://127.0.0.1:5244"}})
+    plugin = OpenlistPlugin(Context(), config=cfg)
+
+    upload_started = asyncio.Event()
+    allow_finish = asyncio.Event()
+
+    class SlowUploadClient(FakeOpenlistClient):
+        async def upload_url_stream(self, source_url, target_path, filename, file_size=None):
+            upload_started.set()
+            await allow_finish.wait()
+            return await super().upload_url_stream(source_url, target_path, filename, file_size)
+
+    fake_client = SlowUploadClient()
+    plugin._create_openlist_client = lambda _uc: fake_client
+
+    async def bot_handler(action, params):
+        if action == "get_group_root_files":
+            return {
+                "files": [
+                    {"file_id": f"/slow_{i}", "file_name": f"part_{i}.bin", "file_size": 100}
+                    for i in range(6)
+                ],
+                "folders": [],
+            }
+        if action == "get_group_file_url":
+            return {"url": f"https://group.cdn.qq.com/{params['file_id'].strip('/')}"}
+        return {}
+
+    bot = FakeBot(bot_handler)
+
+    async def run():
+        starter_evt = AstrMessageEvent(sender_id="4001", group_id=888999, bot=bot)
+
+        async def consume_first():
+            return await _collect_results(plugin.fullbackup_command(starter_evt))
+
+        task = asyncio.create_task(consume_first())
+        await upload_started.wait()
+
+        # 同一群再次触发 ol fullbackup 时拦截并发重复任务
+        dup_res = await _collect_results(plugin.fullbackup_command(starter_evt))
+        assert "当前已有全量备份正在执行" in dup_res[0]["text"]
+
+        # 非发起人的普通群员不能取消他人发起的全量备份
+        other_member = AstrMessageEvent(sender_id="4002", group_id=888999, role="member", bot=bot)
+        deny_cancel = await _collect_results(plugin.fullbackup_command(other_member, "cancel"))
+        assert "权限不足" in deny_cancel[0]["text"]
+
+        # 发起人可执行 ol fullbackup cancel 取消任务
+        ok_cancel = await _collect_results(plugin.fullbackup_command(starter_evt, "cancel"))
+        assert "已请求取消群 888999 的全量备份" in ok_cancel[0]["text"]
+
+        first_out = await task
+        assert "🛑 全量备份已取消" in first_out[-1]["text"]
+        await plugin.terminate()
+
+    asyncio.run(run())
+
+
+def test_autobackup_change_path_compatibility_and_empty_group_message():
+    cfg = MockAstrBotConfig({"global_settings": {"default_openlist_url": "http://127.0.0.1:5244"}})
+    plugin = OpenlistPlugin(Context(), config=cfg)
+    fake_client = FakeOpenlistClient()
+    plugin._create_openlist_client = lambda _uc: fake_client
+
+    # 模拟群 561154743 原本开启在默认目录，现在通过 ol autobackup enable /temp 更改保存位置
+    plugin.global_config_manager.save_runtime_fields({
+        "autobackup_groups": ["561154743:/backup/group_561154743"],
+    })
+
+    async def bot_handler(action, params):
+        # 模拟多账号反向 WS 下未传 self_id 时报 ApiNotAvailable，验证自动补传 self_id 重试
+        if action in ("get_group_root_files", "get_group_files_by_folder") and "self_id" not in params:
+            raise RuntimeError("ApiNotAvailable: multiple reverse ws clients, self_id required")
+
+        gid = int(params.get("group_id", 0))
+        if gid == 561154743:
+            if action == "get_group_file_system_info":
+                return {"file_count": 2}
+            if action == "get_group_root_files":
+                # 模拟协议端对超大 file_count=10000 报错或返回空，无 file_count 或较小值时正常返回（含 id/name 字段兼容）
+                if params.get("file_count") == 10000:
+                    raise RuntimeError("ZodError: file_count must be <= 1000")
+                return {
+                    "files": [{"id": "/root_1", "name": "根目录说明.txt", "size": 300, "bus_id": 102}],
+                    "folders": [{"id": "sub_01", "name": "子文件夹", "total_file_count": 1}],
+                }
+            if action == "get_group_files_by_folder":
+                if params.get("file_count") == 10000:
+                    return {"files": [], "folders": []}
+                return {
+                    "files": [{"id": "/sub_f1", "name": "子目录文档.pdf", "size": 900, "busid": 102}],
+                    "folders": [],
+                }
+            if action == "get_group_file_url":
+                return {"url": f"https://group.cdn.qq.com/561154743/{params['file_id'].strip('/')}"}
+        elif gid == 600001:
+            if action == "get_group_file_system_info":
+                return {"file_count": 0}
+            if action == "get_group_root_files":
+                return {"files": [], "folders": []}
+        return {}
+
+    bot = FakeBot(bot_handler)
+
+    async def run():
+        # 1. 群 561154743 更改自动备份目录到 /temp：兼容回退成功获取根目录与子目录群文件并完成备份
+        admin_evt = AstrMessageEvent(
+            sender_id="1001",
+            self_id="99999",
+            group_id=561154743,
+            is_admin=True,
+            role="admin",
+            bot=bot,
+        )
+        res = await _collect_results(plugin.autobackup_command(admin_evt, "enable", "/temp"))
+        assert "自动备份目录已更新" in res[0]["text"]
+        assert "新目标: /temp" in res[0]["text"]
+        assert "总计 2, 成功 2, 跳过 0, 失败 0" in res[-1]["text"]
+        uploaded_paths = [(t_dir, fname) for _, t_dir, fname, _ in fake_client.uploaded_streams]
+        assert ("/temp", "根目录说明.txt") in uploaded_paths
+        assert ("/temp/子文件夹", "子目录文档.pdf") in uploaded_paths
+
+        # 2. 真正无存量文件的空群 600001 开启/更换自动备份路径时提示友好，不再误报“❌ ...或获取失败”
+        empty_evt = AstrMessageEvent(
+            sender_id="1001",
+            self_id="99999",
+            group_id=600001,
+            is_admin=True,
+            role="admin",
+            bot=bot,
+        )
+        empty_res = await _collect_results(plugin.autobackup_command(empty_evt, "enable", "/empty_temp"))
+        assert "暂无存量群文件或近期闪传" in empty_res[-1]["text"]
+        assert "❌" not in empty_res[-1]["text"]
+        await plugin.terminate()
+
+    asyncio.run(run())

@@ -20,18 +20,27 @@ class RestoreService(PluginService):
     async def _get_group_root_folders(self, event: AstrMessageEvent, group_id) -> dict:
         """Return root group-file folders keyed by folder name."""
         folders = {}
-        if not get_bot_caller(event):
+        target = self._resolve_onebot_target(event)
+        if not get_bot_caller(target):
             return folders
         try:
             root_files = await call_onebot_action(
-                event,
+                target,
                 "get_group_root_files",
                 group_id=maybe_int_id(group_id),
                 file_count=self.GROUP_FILE_LIST_COUNT,
             )
         except Exception as e:
-            logger.warning(f"获取群根目录文件夹列表失败: {e}")
-            return folders
+            logger.warning(f"获取群根目录文件夹列表失败，尝试兼容参数重试: {e}")
+            try:
+                root_files = await call_onebot_action(
+                    target,
+                    "get_group_root_files",
+                    group_id=maybe_int_id(group_id),
+                )
+            except Exception as retry_err:
+                logger.warning(f"获取群根目录文件夹列表失败: {retry_err}")
+                return folders
 
         if isinstance(root_files, dict):
             for folder in root_files.get("folders") or []:
@@ -52,11 +61,12 @@ class RestoreService(PluginService):
         """上传文件至群文件，兼容本地同机路径与跨 Docker 容器 base64/消息组件降级。"""
         abs_path = os.path.abspath(temp_file_path)
         gid = maybe_int_id(target_group_id)
+        target = self._resolve_onebot_target(event)
 
-        if get_bot_caller(event):
+        if get_bot_caller(target):
             try:
                 await call_onebot_action(
-                    event,
+                    target,
                     "upload_group_file",
                     group_id=gid,
                     file=abs_path,
@@ -73,7 +83,7 @@ class RestoreService(PluginService):
                         with open(temp_file_path, "rb") as f:
                             b64_str = base64.b64encode(f.read()).decode("ascii")
                         await call_onebot_action(
-                            event,
+                            target,
                             "upload_group_file",
                             group_id=gid,
                             file=f"base64://{b64_str}",
@@ -267,13 +277,14 @@ class RestoreService(PluginService):
 
                         if is_group:
                             folder_id = None
-                            if "/" in rel_path and get_bot_caller(event):
+                            onebot_target = self._resolve_onebot_target(event)
+                            if "/" in rel_path and get_bot_caller(onebot_target):
                                 folder_name = rel_path.split("/")[0]
                                 if folder_name not in created_folders:
                                     try:
                                         # 同时传 name、folder_name 和 parent_id="/" 兼容 go-cqhttp / NapCat / Lagrange / LLOneBot
                                         await call_onebot_action(
-                                            event,
+                                            onebot_target,
                                             "create_group_file_folder",
                                             group_id=maybe_int_id(target_group_id),
                                             name=folder_name,

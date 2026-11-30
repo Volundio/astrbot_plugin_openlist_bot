@@ -54,6 +54,37 @@ def is_http_url(value) -> bool:
     return isinstance(value, str) and value.strip().startswith(("http://", "https://"))
 
 
+class OneBotTargetProxy:
+    """Bundle a resolved OneBot client with self_id for multi-bot reverse WS routing."""
+
+    def __init__(self, bot, self_id: Optional[str] = None):
+        self.bot = bot
+        self._onebot_self_id = str(self_id) if self_id not in (None, "") else None
+
+
+def extract_self_id(bot_or_event) -> Optional[str]:
+    """Extract bot self_id from AstrMessageEvent, OneBotTargetProxy, or raw OneBot payload."""
+    if bot_or_event is None:
+        return None
+    explicit = getattr(bot_or_event, "_onebot_self_id", None)
+    if explicit not in (None, ""):
+        return str(explicit)
+    get_self_id = getattr(bot_or_event, "get_self_id", None)
+    if callable(get_self_id):
+        try:
+            val = get_self_id()
+            if val not in (None, ""):
+                return str(val)
+        except Exception:
+            pass
+    msg_obj = getattr(bot_or_event, "message_obj", None)
+    for obj in (msg_obj, read_field(msg_obj, "raw_message"), bot_or_event):
+        val = read_field(obj, "self_id")
+        if val not in (None, ""):
+            return str(val)
+    return None
+
+
 def unwrap_action_data(res):
     """Unwrap OneBot raw response envelope if present; aiocqhttp usually returns data directly."""
     if isinstance(res, dict) and "data" in res and ("retcode" in res or "status" in res):
@@ -62,20 +93,62 @@ def unwrap_action_data(res):
 
 
 def get_bot_caller(bot_or_event) -> Optional[Callable]:
-    """Return bot.api.call_action coroutine function if available."""
-    bot = getattr(bot_or_event, "bot", bot_or_event)
-    api = getattr(bot, "api", None)
-    call_action = getattr(api, "call_action", None)
-    return call_action if callable(call_action) else None
+    """Return bot.api.call_action or bot.call_action coroutine function if available."""
+    if bot_or_event is None:
+        return None
+    candidates = []
+    for attr in ("bot", "client"):
+        sub = getattr(bot_or_event, attr, None)
+        if sub is not None:
+            candidates.append(sub)
+    candidates.append(bot_or_event)
+
+    for candidate in candidates:
+        api = getattr(candidate, "api", None)
+        call_action = getattr(api, "call_action", None)
+        if callable(call_action):
+            return call_action
+        direct_call = getattr(candidate, "call_action", None)
+        if callable(direct_call):
+            return direct_call
+    return None
+
+
+def _should_retry_with_self_id(err: BaseException) -> bool:
+    err_name = type(err).__name__.lower()
+    err_text = str(err or "").lower()
+    if "apinotavailable" in err_name or "apinotavailable" in err_text:
+        return True
+    return "self_id" in err_text or "no available" in err_text
 
 
 async def call_onebot_action(bot_or_event, action: str, **params):
-    """Invoke a OneBot action and unwrap its data payload."""
+    """Invoke a OneBot action, retrying with self_id on reverse-WS routing errors, and unwrap its data payload."""
     caller = get_bot_caller(bot_or_event)
     if not caller:
         raise RuntimeError("当前平台适配器不支持 OneBot API 调用")
     clean_params = {k: v for k, v in params.items() if v is not None}
-    raw = await caller(action, **clean_params)
+    try:
+        raw = await caller(action, **clean_params)
+    except Exception as first_err:
+        self_id = (
+            extract_self_id(bot_or_event)
+            if "self_id" not in clean_params and _should_retry_with_self_id(first_err)
+            else None
+        )
+        if not self_id:
+            raise
+        try:
+            raw = await caller(action, self_id=maybe_int_id(self_id), **clean_params)
+        except Exception:
+            raise first_err
+
+    if isinstance(raw, dict) and ("retcode" in raw or "status" in raw):
+        status_val = str(raw.get("status") or "").strip().lower()
+        retcode_int = to_int_or_none(raw.get("retcode"))
+        if status_val == "failed" or (raw.get("retcode") is not None and retcode_int not in (0, None)):
+            err_msg = raw.get("wording") or raw.get("message") or raw.get("msg") or f"retcode={raw.get('retcode')}"
+            raise RuntimeError(f"OneBot {action} 调用失败: {err_msg}")
     return unwrap_action_data(raw)
 
 
