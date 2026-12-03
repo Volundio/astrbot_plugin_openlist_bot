@@ -6,6 +6,7 @@ from astrbot.api import logger
 
 from ..lib.onebot_files import (
     fetch_flash_file_url,
+    get_bot_caller,
     is_http_url,
     resolve_group_file_source,
     resolve_private_file_source,
@@ -24,7 +25,7 @@ class BackupUploader(PluginService):
         item: Dict,
         allow_initial_url: bool = True,
     ) -> Dict[str, str]:
-        """Resolve {'url': ..., 'local_path': ...} for group, private, or flash backup items."""
+        """Resolve {'url': ..., 'local_path': ..., optional 'error': ...} for group, private, or flash backup items."""
         local_path = item.get("local_path") or ""
         if isinstance(local_path, str) and local_path and os.path.isfile(local_path):
             return {"url": "", "local_path": local_path}
@@ -48,19 +49,21 @@ class BackupUploader(PluginService):
         if source_type == "private" or (not group_id and item.get("user_id")):
             user_id = item.get("user_id")
             file_hash = item.get("file_hash")
-            return await resolve_private_file_source(
+            resolved = await resolve_private_file_source(
                 bot,
                 user_id,
                 str(file_id) if file_id else None,
                 file_hash=file_hash,
             )
+            return dict(resolved) if isinstance(resolved, dict) else {"url": "", "local_path": ""}
 
-        return await resolve_group_file_source(
+        resolved = await resolve_group_file_source(
             bot,
             group_id,
             str(file_id) if file_id else None,
             busid=busid,
         )
+        return dict(resolved) if isinstance(resolved, dict) else {"url": "", "local_path": ""}
 
     async def upload_group_file_with_retry(
         self,
@@ -81,12 +84,15 @@ class BackupUploader(PluginService):
         tag = "[闪传备份]" if source_type == "flash" else ("[私聊备份]" if source_type == "private" else "[群备份]")
 
         attempts = max(1, retry_attempts)
+        can_refresh = bool((file_id or fileset_id) and get_bot_caller(bot))
         reason = "URL 流式中转上传失败"
         last_url = initial_url or item.get("url") or item.get("file_url") or ""
 
         for attempt in range(1, attempts + 1):
             try:
                 if attempt == 1 and is_http_url(last_url):
+                    resolved = {"url": last_url.strip(), "local_path": ""}
+                elif not can_refresh and is_http_url(last_url):
                     resolved = {"url": last_url.strip(), "local_path": ""}
                 else:
                     resolved = await self._resolve_item_source(
@@ -97,8 +103,16 @@ class BackupUploader(PluginService):
                     )
                 local_path = resolved.get("local_path") or ""
                 download_url = resolved.get("url") or ""
+                err_detail = str(resolved.get("error") or "").strip()
                 if download_url:
                     last_url = download_url
+                elif (
+                    attempt > 1
+                    and not (local_path and os.path.isfile(local_path))
+                    and not self._is_permanent_group_file_error(err_detail)
+                    and is_http_url(last_url)
+                ):
+                    download_url = last_url.strip()
 
                 if local_path and os.path.isfile(local_path):
                     if await client.upload_file(local_path, target_dir, file_name):
@@ -106,7 +120,7 @@ class BackupUploader(PluginService):
                     reason = "本地文件上传失败"
                     logger.warning(f"{tag} 文件 {file_name} 第 {attempt}/{attempts} 次失败: {reason}")
                 elif not download_url:
-                    reason = "无法获取文件下载 URL"
+                    reason = self._short_backup_fail_reason(err_detail) if err_detail else "无法获取文件下载 URL"
                     logger.warning(f"{tag} 文件 {file_name} 第 {attempt}/{attempts} 次失败: {reason}")
                 else:
                     logger.info(
@@ -126,7 +140,6 @@ class BackupUploader(PluginService):
             if attempt < attempts:
                 await asyncio.sleep(max(0, retry_delay))
 
-        can_refresh = bool(file_id or fileset_id)
         if not can_refresh and not is_http_url(last_url):
             return False, reason
 
@@ -144,7 +157,16 @@ class BackupUploader(PluginService):
         async def refresh_url():
             if not can_refresh:
                 return last_url
-            return await self._resolve_item_source(bot, group_id, item, allow_initial_url=False)
+            refreshed = await self._resolve_item_source(bot, group_id, item, allow_initial_url=False)
+            if isinstance(refreshed, dict):
+                if refreshed.get("url") or (refreshed.get("local_path") and os.path.isfile(refreshed.get("local_path"))):
+                    return refreshed
+                err_text = str(refreshed.get("error") or "").strip()
+                if err_text and self._is_permanent_group_file_error(err_text):
+                    return refreshed
+                if is_http_url(last_url):
+                    return {"url": last_url.strip(), "local_path": ""}
+            return refreshed
 
         prefix_id = group_id or item.get("user_id") or "flash"
         return await self._upload_url_via_temp_file(

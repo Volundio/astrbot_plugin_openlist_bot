@@ -95,7 +95,13 @@ class BackupTargetManager(PluginService):
 
             _, file_name, _ = self.item_target(target_path, item, use_override=False)
             used_for_target = used_names.setdefault(duplicate_key, set())
-            if not used_for_target:
+            preset_override = item.get("_backup_target_name")
+            preset_name = sanitize_remote_filename(preset_override, fallback="") if preset_override else ""
+            if preset_name and preset_name not in used_for_target:
+                used_for_target.add(preset_name)
+                deduped.append(item)
+                continue
+            if not preset_name and not used_for_target:
                 used_for_target.add(file_name)
                 deduped.append(item)
                 continue
@@ -150,16 +156,21 @@ class BackupTargetManager(PluginService):
         if not existing or (not force_unique and self.existing_entry_matches(existing, file_size)):
             return target_name
 
+        source_name = self._backup_item_source_name(item)
+        base_name = sanitize_remote_filename(source_name, fallback="") if source_name else ""
+        if not base_name:
+            base_name = target_name
+
         suffix = self.duplicate_suffix(item)
-        candidate = self.filename_with_suffix(target_name, suffix)
+        candidate = self.filename_with_suffix(base_name, suffix)
         existing = existing_files.get(candidate)
-        if not existing or self.existing_entry_matches(existing, file_size):
+        if not existing or (not force_unique and self.existing_entry_matches(existing, file_size)):
             return candidate
 
         for index in range(2, 1000):
-            candidate = self.filename_with_suffix(target_name, f"{suffix}-{index}")
+            candidate = self.filename_with_suffix(base_name, f"{suffix}-{index}")
             existing = existing_files.get(candidate)
-            if not existing or self.existing_entry_matches(existing, file_size):
+            if not existing or (not force_unique and self.existing_entry_matches(existing, file_size)):
                 return candidate
 
         logger.warning(f"无法为同名文件生成未占用名称，将使用原名: {target_name}")

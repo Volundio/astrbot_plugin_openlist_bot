@@ -372,15 +372,16 @@ class BackupService(PluginService):
                 raw_file_field=read_field(component, "file"),
                 raw_url_field=read_field(component, "url"),
             )
+            comp_fsize = read_field(component, "file_size")
+            if comp_fsize is None:
+                comp_fsize = read_field(component, "size")
             return {
                 "group_id": group_id,
                 "user_id": user_id,
                 "file_name": comp_name,
                 "file_id": read_field(component, "file_id"),
                 "file_hash": read_field(component, "file_hash"),
-                "file_size": to_int_or_none(
-                    read_field(component, "file_size") or read_field(component, "size")
-                ),
+                "file_size": to_int_or_none(comp_fsize),
                 "file_url": comp_url,
                 "busid": read_field(component, "busid", 0),
                 "file_component": component,
@@ -472,13 +473,18 @@ class BackupService(PluginService):
                     fallback_name=comp_fallback_name,
                 )
 
+                seg_fsize = (
+                    data_dict.get("file_size")
+                    if data_dict.get("file_size") is not None
+                    else data_dict.get("size")
+                )
                 file_payloads.append({
                     "group_id": group_id,
                     "user_id": user_id,
                     "file_name": file_name,
                     "file_id": data_dict.get("file_id") or data_dict.get("id"),
                     "file_hash": data_dict.get("file_hash") or data_dict.get("hash"),
-                    "file_size": to_int_or_none(data_dict.get("file_size") or data_dict.get("size")),
+                    "file_size": to_int_or_none(seg_fsize),
                     "file_url": file_url,
                     "busid": data_dict.get("busid", 0),
                     "file_component": file_component,
@@ -624,12 +630,13 @@ class BackupService(PluginService):
                 )
                 if not sub_id or not sub_name:
                     continue
+                sub_expected = to_int_or_none(folder.get("total_file_count", folder.get("file_count")))
                 sub_files, _, sub_err = await self.scanner._fetch_group_folder_listing(
                     onebot_target,
                     gid,
                     folder_id=str(sub_id),
                     current_path=sub_name,
-                    expected_count=0,
+                    expected_count=sub_expected,
                 )
                 if sub_err:
                     continue
@@ -661,6 +668,8 @@ class BackupService(PluginService):
         """后台执行单个群聊或私聊文件自动备份，避免阻塞同一条消息上的其他处理器。"""
         async with self.autobackup_semaphore:
             file_path = None
+            norm_root_target = self._normalize_openlist_path(target_path)
+            effective_target_dir = norm_root_target
             try:
                 safe_name = self._sanitize_remote_filename(file_name, fallback="file")
                 max_size_mb = self._get_size_limit_mb(user_config, "backup_max_size", 0)
@@ -672,7 +681,7 @@ class BackupService(PluginService):
                 effective_target_dir = (
                     await self._resolve_group_upload_target_dir(onebot_target, group_id, file_id, target_path)
                     if group_id and file_id
-                    else self._normalize_openlist_path(target_path)
+                    else norm_root_target
                 )
 
                 logger.info(f"🚀 [自动备份] 发现新文件: {safe_name} -> {effective_target_dir}")
@@ -752,15 +761,26 @@ class BackupService(PluginService):
                             if max_size_mb > 0 and actual_size > (max_size_mb * 1024 * 1024):
                                 logger.info(f"⏭️ [自动备份] 文件 {safe_name} 实际下载大小 {actual_size} 超过限制 {max_size_mb}MB，跳过。")
                                 return
-                            success = await client.upload_file(file_path, effective_target_dir, target_file_name)
-                            fail_reason = "本地组件文件上传失败"
+                            success = False
+                            attempts = max(1, retry_attempts)
+                            for attempt in range(1, attempts + 1):
+                                if await client.upload_file(file_path, effective_target_dir, target_file_name):
+                                    success = True
+                                    break
+                                logger.warning(
+                                    f"[自动备份] 本地组件文件 {target_file_name} 第 {attempt}/{attempts} 次上传失败"
+                                )
+                                if attempt < attempts:
+                                    await asyncio.sleep(max(0, retry_delay))
+                            fail_reason = "" if success else "本地组件文件上传失败"
                         else:
                             logger.warning(f"⚠️ [自动备份] 无可用下载来源，跳过文件: {safe_name}")
                             return
 
                         if success:
                             logger.info(f"✅ [自动备份] 文件 {target_file_name} 上传成功。")
-                            self._invalidate_openlist_cache(user_config, effective_target_dir, user_id or None)
+                            for inv_dir in sorted({norm_root_target, effective_target_dir}):
+                                self._invalidate_openlist_cache(user_config, inv_dir, user_id or None)
                         else:
                             logger.error(f"❌ [自动备份] 文件 {target_file_name} 上传失败: {fail_reason}")
                             await self._enqueue_pending_autobackup(
@@ -771,7 +791,7 @@ class BackupService(PluginService):
             except Exception as e:
                 logger.error(f"❌ [自动备份] 处理文件 {file_name} 出错: {e}", exc_info=True)
                 await self._enqueue_pending_autobackup(
-                    target_path,
+                    effective_target_dir,
                     {
                         "source_type": "group" if group_id else "private",
                         "user_id": user_id,
@@ -818,7 +838,7 @@ class BackupService(PluginService):
 
             async with self._create_openlist_client(user_config) as client:
                 ensured_dirs = set()
-                uploaded_any = False
+                uploaded_dirs = set()
                 for raw_item in flash_files:
                     item = self.scanner._strip_transient_fields(raw_item)
                     file_name = item.get("file_name") or "flash_file"
@@ -877,7 +897,7 @@ class BackupService(PluginService):
                                 initial_url=item.get("url"),
                             )
                             if ok:
-                                uploaded_any = True
+                                uploaded_dirs.add(target_dir)
                             else:
                                 await self._enqueue_pending_autobackup(
                                     target_dir, item, group_id=group_id, user_id=user_id, reason=fail_reason
@@ -885,8 +905,9 @@ class BackupService(PluginService):
                         finally:
                             await self._release_target_lock(lock_key, target_lock)
 
-                if uploaded_any:
-                    self._invalidate_openlist_cache(user_config, target_root_path, user_id or None)
+                if uploaded_dirs:
+                    for inv_dir in sorted({self._normalize_openlist_path(target_root_path)} | uploaded_dirs):
+                        self._invalidate_openlist_cache(user_config, inv_dir, user_id or None)
         except Exception as e:
             logger.error(f"❌ [闪传自动备份] 处理闪传出错: {e}", exc_info=True)
 
@@ -946,6 +967,10 @@ class BackupService(PluginService):
         if not pending_entries:
             return 0, 0
 
+        has_caller = bool(onebot_target is not None and get_bot_caller(onebot_target))
+        ws_state = self._is_onebot_ws_connected(onebot_target) if has_caller else False
+        bot_ready = bool(has_caller and ws_state is not False)
+
         recovered = 0
         remaining_keys = {}
         for entry in pending_entries:
@@ -960,9 +985,22 @@ class BackupService(PluginService):
                 remaining_keys[key] = entry
                 continue
 
-            file_name = item.get("_backup_target_name") or item.get("file_name") or "file"
+            has_direct_source = bool(
+                is_http_url(item.get("url") or item.get("file_url"))
+                or (
+                    isinstance(item.get("local_path"), str)
+                    and item.get("local_path")
+                    and os.path.isfile(item.get("local_path"))
+                )
+            )
+            if not bot_ready and not has_direct_source:
+                remaining_keys[key] = entry
+                continue
+
+            source_name = self._sanitize_remote_filename(self._backup_item_source_name(item), fallback="file")
+            file_name = item.get("_backup_target_name") or source_name
             file_size = self._backup_item_size(item)
-            lock_key = self._normalize_openlist_path(f"{target_dir.rstrip('/')}/{file_name}")
+            lock_key = self._normalize_openlist_path(f"{target_dir.rstrip('/')}/{source_name}")
             async with self.autobackup_semaphore:
                 target_lock = await self._acquire_target_lock(lock_key)
                 try:
@@ -974,11 +1012,29 @@ class BackupService(PluginService):
                                 remaining_keys[key] = updated_entry
                             continue
 
+                        skip_existing = self._get_bool_config(cfg, "backup_skip_existing", True)
                         existing_files = await self.target.openlist_files_by_name(client, target_dir, refresh=True)
-                        existing = existing_files.get(file_name)
-                        if existing and self.target.existing_entry_matches(existing, file_size):
-                            recovered += 1
-                            continue
+                        if skip_existing:
+                            existing = existing_files.get(file_name)
+                            if existing and self.target.existing_entry_matches(existing, file_size):
+                                recovered += 1
+                                continue
+                            if file_name != source_name:
+                                orig_existing = existing_files.get(source_name)
+                                if orig_existing and self.target.existing_entry_matches(orig_existing, file_size):
+                                    recovered += 1
+                                    continue
+
+                        resolved_name = self.target.resolve_target_name(existing_files, file_name, item)
+                        if skip_existing and resolved_name != file_name:
+                            resolved_existing = existing_files.get(resolved_name)
+                            if resolved_existing and self.target.existing_entry_matches(resolved_existing, file_size):
+                                recovered += 1
+                                continue
+                        if resolved_name != file_name:
+                            item["_backup_target_name"] = resolved_name
+                            logger.info(f"📌 [自动备份巡检] 同名冲突文件改名补传: {file_name} -> {resolved_name}")
+                            file_name = resolved_name
 
                         retry_attempts = self._get_positive_int_config(cfg, "backup_retry_attempts", 3)
                         retry_delay = self._get_positive_int_config(cfg, "backup_retry_delay", 5, minimum=0)
@@ -1151,7 +1207,7 @@ class BackupService(PluginService):
         last_ws_connected: Optional[bool] = None
         try:
             # 启动初期：若已配置自动备份目标或存在待补偿队列，等待协议端连接就绪后执行一次启动补漏
-            if self._has_autobackup_targets_or_pending():
+            if not self._startup_catchup_done and self._has_autobackup_targets_or_pending():
                 for _ in range(5):
                     bot_target = self._resolve_background_onebot_target()
                     ws_state = self._is_onebot_ws_connected(bot_target)
@@ -1165,15 +1221,26 @@ class BackupService(PluginService):
                     # 即使 OneBot 尚未连上，若仅有纯 URL 待补偿项也先尝试一轮
                     await self._retry_pending_autobackup_queue(None, self.get_global_config())
 
+            cooldown_wait_seconds: Optional[float] = None
             while True:
-                self._patrol_wakeup_event.clear()
-                try:
-                    await asyncio.wait_for(self._patrol_wakeup_event.wait(), timeout=self.PATROL_POLL_SECONDS)
-                except asyncio.TimeoutError:
-                    pass
+                if cooldown_wait_seconds is not None:
+                    self._patrol_wakeup_event.clear()
+                    try:
+                        await asyncio.wait_for(self._patrol_wakeup_event.wait(), timeout=cooldown_wait_seconds)
+                    except asyncio.TimeoutError:
+                        pass
+                    cooldown_wait_seconds = None
+                else:
+                    if not self._patrol_wakeup_event.is_set():
+                        try:
+                            await asyncio.wait_for(self._patrol_wakeup_event.wait(), timeout=self.PATROL_POLL_SECONDS)
+                        except asyncio.TimeoutError:
+                            pass
+                    self._patrol_wakeup_event.clear()
 
                 global_cfg = self.get_global_config()
                 if not self._has_autobackup_targets_or_pending(global_cfg):
+                    self._patrol_manual_reason = None
                     continue
 
                 bot_target = self._resolve_background_onebot_target()
@@ -1182,13 +1249,23 @@ class BackupService(PluginService):
                 if curr_ws is not None:
                     last_ws_connected = curr_ws
 
+                if reconnected and not self._patrol_manual_reason:
+                    self._patrol_manual_reason = "检测到 OneBot 断线重连"
+
                 now = time.monotonic()
                 manual_reason = self._patrol_manual_reason
-                if manual_reason or reconnected:
-                    if now - self._last_patrol_time >= self.PATROL_RECONNECT_COOLDOWN_SECONDS or self._last_patrol_time == 0.0:
-                        self._patrol_manual_reason = None
-                        reason = manual_reason or "检测到 OneBot 断线重连"
-                        await self.run_autobackup_catchup_once(reason, onebot_target=bot_target)
+                if manual_reason:
+                    elapsed = now - self._last_patrol_time
+                    if self._last_patrol_time == 0.0 or elapsed >= self.PATROL_RECONNECT_COOLDOWN_SECONDS:
+                        res = await self.run_autobackup_catchup_once(manual_reason, onebot_target=bot_target)
+                        if res.get("bot_ready"):
+                            if self._patrol_manual_reason == manual_reason:
+                                self._patrol_manual_reason = None
+                        else:
+                            cooldown_wait_seconds = 2.0
+                    else:
+                        remaining = self.PATROL_RECONNECT_COOLDOWN_SECONDS - elapsed
+                        cooldown_wait_seconds = max(1.0, float(remaining))
                     continue
 
                 interval_min = self._get_size_limit_mb(global_cfg, "autobackup_sync_interval_minutes", 30)
@@ -1545,6 +1622,7 @@ class BackupService(PluginService):
         skip_existing = True if force_skip_existing else self._get_bool_config(user_config, "backup_skip_existing", True)
         existing_cache = {}
         existing_cache_lock = asyncio.Lock()
+        uploaded_dirs = set()
 
         async with self._create_openlist_client(user_config) as client:
             prepared_dirs = set()
@@ -1596,7 +1674,7 @@ class BackupService(PluginService):
                     failed_dirs.add(target_dir)
                     logger.error(f"❌ [备份] 创建目标目录失败: {target_dir}")
 
-            if not cancelled and skip_existing:
+            if not cancelled:
                 for target_dir in sorted(prepared_dirs):
                     if should_cancel():
                         cancelled = True
@@ -1709,6 +1787,7 @@ class BackupService(PluginService):
                     )
                     if up_res:
                         success_count += 1
+                        uploaded_dirs.add(target_dir)
                         await record_uploaded_file(target_dir, file_name, item_size)
                     else:
                         fail_count += 1
@@ -1756,12 +1835,12 @@ class BackupService(PluginService):
                 worker_count = min(3, len(upload_items))
                 workers = [asyncio.create_task(worker()) for _ in range(worker_count)]
                 workers_future = asyncio.gather(*workers, return_exceptions=True)
-
-                if cancel_event is None:
-                    await workers_future
-                else:
-                    cancel_waiter = asyncio.create_task(cancel_event.wait())
-                    try:
+                cancel_waiter = None
+                try:
+                    if cancel_event is None:
+                        await workers_future
+                    else:
+                        cancel_waiter = asyncio.create_task(cancel_event.wait())
                         done, _ = await asyncio.wait(
                             {workers_future, cancel_waiter},
                             return_when=asyncio.FIRST_COMPLETED,
@@ -1776,17 +1855,41 @@ class BackupService(PluginService):
                             await workers_future
                             if cancel_event.is_set():
                                 cancelled = True
-                    finally:
-                        if not cancel_waiter.done():
-                            cancel_waiter.cancel()
-                        await asyncio.gather(cancel_waiter, return_exceptions=True)
+                finally:
+                    if cancel_waiter is not None and not cancel_waiter.done():
+                        cancel_waiter.cancel()
+                    for w in workers:
+                        if not w.done():
+                            w.cancel()
+                    cleanup_awaitables = list(workers)
+                    if cancel_waiter is not None:
+                        cleanup_awaitables.append(cancel_waiter)
+                    await asyncio.gather(*cleanup_awaitables, return_exceptions=True)
+
+        def invalidate_backup_dirs():
+            for inv_dir in sorted({self._normalize_openlist_path(target_path)} | uploaded_dirs):
+                self._invalidate_openlist_cache(user_config, inv_dir)
 
         if cancelled or should_cancel():
             if success_count:
-                self._invalidate_openlist_cache(user_config, target_path)
+                invalidate_backup_dirs()
             processed_count = success_count + skipped_count + fail_count
             remaining_count = max(0, total - processed_count)
             if not is_auto:
+                if retry_key and failed_items:
+                    self._save_backup_retry_state(
+                        retry_key,
+                        {
+                            "scope_type": "private" if is_private_scope else "group",
+                            "group_id": group_id,
+                            "private_user_id": private_user_id,
+                            "target_path": target_path,
+                            "items": failed_items,
+                            "force_skip_existing": bool(force_skip_existing),
+                            "used_global_config": bool(used_global_config),
+                            "timestamp": time.time(),
+                        },
+                    )
                 failed_list = self._format_failed_backup_items(failed_items)
                 yield event.plain_result(
                     f"🛑 {cancel_title}已取消\n"
@@ -1804,7 +1907,7 @@ class BackupService(PluginService):
 
         if not is_auto:
             if success_count:
-                self._invalidate_openlist_cache(user_config, target_path)
+                invalidate_backup_dirs()
             if retry_key:
                 if failed_items:
                     self._save_backup_retry_state(
@@ -1833,7 +1936,7 @@ class BackupService(PluginService):
             )
         else:
             if success_count:
-                self._invalidate_openlist_cache(user_config, target_path)
+                invalidate_backup_dirs()
             logger.info(f"✅ [自动备份] 任务结束。{scope_label}: 成功 {success_count}, 跳过 {skipped_count}, 失败 {fail_count}")
 
     @staticmethod
@@ -2373,7 +2476,8 @@ class BackupService(PluginService):
                     )
                 current_target_path = None
                 for entry in entries:
-                    if self._autobackup_entry_group_id(entry) == target_id:
+                    entry_id = self._autobackup_entry_group_id(entry)
+                    if entry_id == target_id or (target_id == "*" and entry_id == "all"):
                         raw_p = (entry.split(":", 1)[1].strip() if ":" in entry else "") or default_tpl
                         current_target_path = (
                             raw_p if target_id == "*" else self._render_backup_path(raw_p, user_id=target_id)
@@ -2410,9 +2514,36 @@ class BackupService(PluginService):
                     )
                     return
 
+            allow_empty_global_wildcard = (
+                scope_type == "private"
+                and target_id == "*"
+                and bool(global_cfg.get("require_user_auth", False))
+            )
+            if not allow_empty_global_wildcard:
+                validation_cfg = (
+                    global_cfg
+                    if (scope_type == "group" or target_id == "*")
+                    else self.get_user_config(target_id)
+                )
+                if not self._validate_config(validation_cfg):
+                    yield event.plain_result(self._format_usage_tip(
+                        "请先配置 OpenList 连接信息",
+                        "ol config setup",
+                        [
+                            "ol config setup",
+                            "ol config set openlist_url http://127.0.0.1:5244",
+                            "ol config test",
+                        ],
+                    ))
+                    return
+
             target_path = requested_target_path
             new_entry = f"{target_id}:{target_path}"
-            new_entries = [item for item in entries if self._autobackup_entry_group_id(item) != target_id]
+            new_entries = [
+                item for item in entries
+                if self._autobackup_entry_group_id(item) != target_id
+                and not (target_id == "*" and self._autobackup_entry_group_id(item) == "all")
+            ]
             new_entries.append(new_entry)
             self.global_config_manager.save_runtime_fields({list_field: new_entries})
 
