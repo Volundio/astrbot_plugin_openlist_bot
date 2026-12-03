@@ -7,6 +7,7 @@ from ..lib.config import (
     CLEAR_EXTENSION_VALUES,
     CONFIG_ALIASES,
     EXTENSION_CONFIG_KEYS,
+    GLOBAL_ONLY_SETTABLE_CONFIG_KEYS,
     GLOBAL_SETTABLE_CONFIG_KEYS,
     INTEGER_CONFIG_RULES,
     USER_SETTABLE_CONFIG_KEYS,
@@ -71,7 +72,7 @@ class ConfigCommandService(PluginService):
         user_id = event.get_sender_id()
         action = (action or "show").strip().lower()
         global_cfg = self.get_global_config()
-        require_auth = bool(global_cfg.get("require_user_auth", False))
+        require_auth = self._get_bool_config(global_cfg, "require_user_auth", False)
 
         if action == "show":
             effective_config = self.get_user_config(user_id)
@@ -170,8 +171,11 @@ class ConfigCommandService(PluginService):
                 return
 
             display_value = "***" if canonical_key in ("password", "token") else str(parsed_value)
-            # 若为全局共享模式，或管理员显式修改全局专属配置项（如 require_user_auth），直接修改全局配置
-            is_global_only_key = canonical_key in ("require_user_auth", "autobackup_default_path", "private_autobackup_default_path")
+            # 若为全局共享模式，或管理员显式修改全局专属配置项（如 require_user_auth / autobackup_sync_interval_minutes / default_*），直接修改全局配置
+            is_global_only_key = (
+                key in GLOBAL_ONLY_SETTABLE_CONFIG_KEYS
+                or canonical_key in GLOBAL_ONLY_SETTABLE_CONFIG_KEYS
+            )
             if not require_auth or is_global_only_key:
                 if not self._is_event_admin(event):
                     yield event.plain_result("❌ 权限不足：只有管理员可以修改全局配置项。")
@@ -195,9 +199,18 @@ class ConfigCommandService(PluginService):
                 ))
                 return
             canonical_key = CONFIG_ALIASES.get(key, key)
-            if not require_auth:
+            is_global_only_key = (
+                key in GLOBAL_ONLY_SETTABLE_CONFIG_KEYS
+                or canonical_key in GLOBAL_ONLY_SETTABLE_CONFIG_KEYS
+            )
+            if not require_auth or is_global_only_key:
                 if not self._is_event_admin(event):
-                    yield event.plain_result("❌ 权限不足：当前为全局共享模式，只有管理员可以重置全局配置。")
+                    msg = (
+                        "❌ 权限不足：当前为全局共享模式，只有管理员可以重置全局配置。"
+                        if not require_auth
+                        else "❌ 权限不足：只有管理员可以重置全局配置项。"
+                    )
+                    yield event.plain_result(msg)
                     return
                 default_val = self.global_config_manager.default_config.get(canonical_key)
                 if canonical_key not in self.global_config_manager.default_config:
@@ -206,8 +219,13 @@ class ConfigCommandService(PluginService):
                 self.set_global_config_value(canonical_key, default_val)
                 yield event.plain_result(f"✅ 已将全局配置 {canonical_key} 重置为默认值: {default_val}")
             else:
+                if key not in USER_SETTABLE_CONFIG_KEYS and canonical_key not in USER_SETTABLE_CONFIG_KEYS:
+                    yield event.plain_result(f"❌ 未知或不支持个人重置的配置项：{key}")
+                    return
                 user_manager = self.get_user_config_manager(user_id)
                 user_manager.unset_value(canonical_key)
+                if canonical_key in ("openlist_url", "username", "password", "token"):
+                    OpenlistClient.clear_token_cache()
                 yield event.plain_result(f"✅ 已移除个人覆盖项 {canonical_key}，现已恢复继承全局配置。")
 
         elif action == "test":

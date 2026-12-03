@@ -3,6 +3,7 @@ import json
 import os
 import posixpath
 import time
+import uuid
 from typing import Dict, Optional
 from astrbot.api import logger
 from astrbot.api.star import StarTools
@@ -25,12 +26,14 @@ class CacheManager:
             return str(fallback_user_id or "anon")
         token = str(user_config.get("token") or "").strip()
         username = str(user_config.get("username") or "").strip()
+        password = str(user_config.get("password") or "")
         base_dir = str(user_config.get("fixed_base_directory") or "").strip()
         if token:
             token_sig = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
             return f"token:{token_sig}:{base_dir}"
-        if username:
-            return f"user:{username}:{base_dir}"
+        if username and password:
+            cred_sig = hashlib.sha256(f"{username}:{password}".encode("utf-8")).hexdigest()[:16]
+            return f"user:{username}:{cred_sig}:{base_dir}"
         return f"anon:{base_dir}"
 
     def _normalize_path(self, path: str) -> str:
@@ -41,7 +44,7 @@ class CacheManager:
 
     def _get_cache_key(self, url: str, path: str, scope: str) -> str:
         """根据URL、归一化路径和认证作用域生成唯一缓存键"""
-        norm_url = (url or "").rstrip("/")
+        norm_url = (url or "").strip().rstrip("/")
         norm_path = self._normalize_path(path)
         content = f"{norm_url}:{norm_path}:{scope}"
         return hashlib.md5(content.encode("utf-8")).hexdigest()
@@ -95,13 +98,15 @@ class CacheManager:
         data: Dict = None,
         auth_scope: Optional[str] = None,
     ):
-        """将数据保存到本地缓存"""
+        """将数据保存到本地缓存（使用 .tmp 临时文件原子替换，避免并发读到半写 JSON）"""
+        tmp_file = None
         try:
             scope = auth_scope if auth_scope is not None else str(user_id or "")
-            norm_url = (url or "").rstrip("/")
+            norm_url = (url or "").strip().rstrip("/")
             norm_path = self._normalize_path(path)
             cache_key = self._get_cache_key(norm_url, norm_path, scope)
             cache_file = self._get_cache_file(cache_key)
+            tmp_file = f"{cache_file}.{os.getpid()}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.tmp"
 
             cache_data = {
                 "timestamp": time.time(),
@@ -112,20 +117,26 @@ class CacheManager:
                 "data": data,
             }
 
-            with open(cache_file, "w", encoding="utf-8") as f:
+            with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(cache_data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp_file, cache_file)
         except Exception as e:
+            if tmp_file:
+                self._remove_cache_file(tmp_file)
             logger.debug(f"写入缓存失败: {e}")
 
-    def invalidate_path(self, url: str, path: str = None):
-        """精确失效指定 OpenList 服务器的目录（及其父目录）缓存，避免误删其他服务器缓存。"""
+    def invalidate_path(self, url: str, path: str = None, include_subpaths: bool = True):
+        """精确失效指定 OpenList 服务器的目录（及其父目录与子目录树）缓存，避免误删其他服务器缓存。"""
         try:
-            norm_url = (url or "").rstrip("/")
+            norm_url = (url or "").strip().rstrip("/")
             target_paths = None
+            subpath_prefix = None
             if path is not None:
                 norm_path = self._normalize_path(path)
                 parent_path = posixpath.dirname(norm_path.rstrip("/")) or "/"
                 target_paths = {norm_path, parent_path}
+                if include_subpaths:
+                    subpath_prefix = "/" if norm_path == "/" else f"{norm_path.rstrip('/')}/"
 
             for filename in os.listdir(self.cache_dir):
                 if not filename.endswith(".json"):
@@ -134,11 +145,18 @@ class CacheManager:
                 try:
                     with open(cache_file, "r", encoding="utf-8") as f:
                         cache_data = json.load(f)
-                    cached_url = (cache_data.get("url") or "").rstrip("/")
+                    cached_url = (cache_data.get("url") or "").strip().rstrip("/")
                     if norm_url and cached_url != norm_url:
                         continue
-                    if target_paths is not None and cache_data.get("path") not in target_paths:
-                        continue
+                    if target_paths is not None:
+                        cached_path = self._normalize_path(cache_data.get("path") or "/")
+                        in_targets = cached_path in target_paths
+                        in_subtree = bool(
+                            subpath_prefix
+                            and (subpath_prefix == "/" or cached_path.startswith(subpath_prefix))
+                        )
+                        if not in_targets and not in_subtree:
+                            continue
                     self._remove_cache_file(cache_file)
                 except (OSError, json.JSONDecodeError):
                     self._remove_cache_file(cache_file)
