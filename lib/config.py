@@ -1,5 +1,7 @@
 import json
 import os
+import time
+import uuid
 from typing import Dict, Set
 from astrbot.api import logger
 from astrbot.api.star import StarTools
@@ -136,6 +138,25 @@ def _safe_user_id_filename(user_id: str) -> str:
     return safe or "unknown_user"
 
 
+def _atomic_write_json(file_path: str, data: Dict):
+    """同目录临时文件 (.tmp) + os.replace 原子写入 JSON，异常时清理残留临时文件。"""
+    parent_dir = os.path.dirname(file_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    tmp_path = f"{file_path}.{os.getpid()}.{time.time_ns()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, file_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 class UserConfigManager:
     """用户配置管理器 - 每个用户独立配置"""
 
@@ -247,8 +268,7 @@ class UserConfigManager:
     def save_config(self, config: Dict):
         """将用户配置保存到本地文件"""
         try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(self.config_file, config)
         except Exception as e:
             logger.error(f"保存用户 {self.user_id} 配置失败: {e}")
 
@@ -343,6 +363,9 @@ class GlobalConfigManager:
         overrides[key] = value
         raw[GLOBAL_OVERRIDES_FIELD] = overrides
         raw[key] = value
+        for legacy_k, local_k in GLOBAL_LEGACY_CONFIG_KEYS.items():
+            if local_k == key and legacy_k in raw:
+                raw.pop(legacy_k, None)
         self.save_config(raw)
 
     def clear_global_override(self, key: str):
@@ -357,6 +380,10 @@ class GlobalConfigManager:
         if key in raw and key not in ("autobackup_groups", "autobackup_private_users"):
             raw.pop(key, None)
             changed = True
+        for legacy_k, local_k in GLOBAL_LEGACY_CONFIG_KEYS.items():
+            if local_k == key and legacy_k in raw:
+                raw.pop(legacy_k, None)
+                changed = True
         if changed:
             self.save_config(raw)
 
@@ -368,7 +395,6 @@ class GlobalConfigManager:
     def save_config(self, config: Dict):
         """将全局配置保存到本地文件"""
         try:
-            with open(self.config_file, "w", encoding="utf-8") as f:
-                json.dump(config, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(self.config_file, config)
         except Exception as e:
             logger.error(f"保存全局配置失败: {e}")

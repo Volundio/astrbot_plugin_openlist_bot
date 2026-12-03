@@ -1,4 +1,5 @@
 import posixpath
+import time
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
@@ -28,7 +29,7 @@ class BrowseService(PluginService):
         path = (path or "").strip()
         target_path = self._resolve_target_path(nav_key, path)
         path_candidates = [target_path]
-        if path.isdigit():
+        if path.isascii() and path.isdecimal():
             number = int(path)
             item = self._get_item_by_number(nav_key, number)
             if item:
@@ -118,9 +119,9 @@ class BrowseService(PluginService):
             yield event.plain_result("🤔 没有可供翻页的列表，请先使用 ol ls 查看一个目录。")
             return
         all_items = nav_state.get("items", [])
-        max_files_per_page = max(1, int(user_config.get("max_display_files", 20) or 20))
+        max_files_per_page = self._get_positive_int_config(user_config, "max_display_files", 20)
         total_pages = max(1, (len(all_items) + max_files_per_page - 1) // max_files_per_page)
-        current_page = min(max(1, int(nav_state.get("current_page", 1) or 1)), total_pages)
+        current_page = min(self._get_positive_int_config(nav_state, "current_page", 1), total_pages)
 
         if current_page < total_pages:
             nav_state["current_page"] = current_page + 1
@@ -143,9 +144,9 @@ class BrowseService(PluginService):
             yield event.plain_result("🤔 没有可供翻页的列表，请先使用 ol ls 查看一个目录。")
             return
         all_items = nav_state.get("items", [])
-        max_files_per_page = max(1, int(user_config.get("max_display_files", 20) or 20))
+        max_files_per_page = self._get_positive_int_config(user_config, "max_display_files", 20)
         total_pages = max(1, (len(all_items) + max_files_per_page - 1) // max_files_per_page)
-        current_page = min(max(1, int(nav_state.get("current_page", 1) or 1)), total_pages)
+        current_page = min(self._get_positive_int_config(nav_state, "current_page", 1), total_pages)
 
         if current_page > 1:
             nav_state["current_page"] = current_page - 1
@@ -160,6 +161,7 @@ class BrowseService(PluginService):
 
     async def search_files(self, event: AstrMessageEvent, keyword: str = "", path: str = "/"):
         """搜索文件"""
+        keyword = (keyword or "").strip()
         if not keyword:
             yield event.plain_result(self._format_usage_tip(
                 "缺少搜索关键词",
@@ -230,7 +232,7 @@ class BrowseService(PluginService):
             ))
             return
 
-        if path.isdigit():
+        if path.isascii() and path.isdecimal():
             number = int(path)
             item = self._get_item_by_number(nav_key, number)
             if not item:
@@ -328,7 +330,7 @@ class BrowseService(PluginService):
         item_to_download = None
         full_path_override = None
 
-        if path.isdigit():
+        if path.isascii() and path.isdecimal():
             number = int(path)
             item = self._get_item_by_number(nav_key, number)
             if item:
@@ -475,8 +477,9 @@ class BrowseService(PluginService):
         target_dir = None
         target_names = []
         display_name = ""
+        full_path = ""
 
-        if path.isdigit():
+        if path.isascii() and path.isdecimal():
             number = int(path)
             item = self._get_item_by_number(nav_key, number)
             if item:
@@ -509,7 +512,7 @@ class BrowseService(PluginService):
                 success = await client.remove(target_dir, target_names)
                 if success:
                     yield event.plain_result(f"✅ 已删除: {display_name}")
-                    self._invalidate_openlist_cache(user_config, target_dir, user_id)
+                    self._invalidate_openlist_cache(user_config, full_path, user_id)
 
                     nav_state = self._get_user_navigation_state(nav_key)
                     current_path = self._normalize_openlist_path(nav_state["current_path"])
@@ -521,6 +524,15 @@ class BrowseService(PluginService):
                             p = "/" + p
                         deleted_full_paths.append(p)
 
+                    nav_state["parent_paths"] = [
+                        p for p in nav_state.get("parent_paths", [])
+                        if not any(
+                            self._normalize_openlist_path(p) == deleted_path
+                            or self._normalize_openlist_path(p).startswith(deleted_path + "/")
+                            for deleted_path in deleted_full_paths
+                        )
+                    ]
+
                     is_current_path_deleted = any(
                         current_path == deleted_path or current_path.startswith(deleted_path + "/")
                         for deleted_path in deleted_full_paths
@@ -528,17 +540,17 @@ class BrowseService(PluginService):
 
                     if is_current_path_deleted:
                         result = await client.list_files("/", per_page=0)
-                        if result is not None:
-                            files = result.get("content") or []
-                            self.user_navigation_state[nav_key] = {
-                                "current_path": "/",
-                                "display_title": None,
-                                "is_search": False,
-                                "items": files,
-                                "parent_paths": [],
-                                "current_page": 1,
-                            }
-                            yield event.plain_result("⚠️ 当前目录已被删除，已自动返回根目录。")
+                        files = (result.get("content") or []) if result is not None else []
+                        self.user_navigation_state[nav_key] = {
+                            "current_path": "/",
+                            "display_title": None,
+                            "is_search": False,
+                            "items": files,
+                            "parent_paths": [],
+                            "current_page": 1,
+                            "updated_at": time.time(),
+                        }
+                        yield event.plain_result("⚠️ 当前目录已被删除，已自动返回根目录。")
                     elif not nav_state.get("is_search") and target_dir == current_path:
                         result = await client.list_files(current_path, per_page=0, refresh=True)
                         if result is not None:
@@ -587,7 +599,7 @@ class BrowseService(PluginService):
                 if success:
                     yield event.plain_result(f"✅ 已创建文件夹: {name}")
                     parent_path = posixpath.dirname(full_path) or "/"
-                    self._invalidate_openlist_cache(user_config, parent_path, user_id)
+                    self._invalidate_openlist_cache(user_config, full_path, user_id)
                     nav_state = self._get_user_navigation_state(nav_key)
                     current_path = self._normalize_openlist_path(nav_state["current_path"])
                     if not nav_state.get("is_search") and (

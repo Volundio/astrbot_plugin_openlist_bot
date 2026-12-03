@@ -15,6 +15,8 @@ from .lib.cache import CacheManager
 from .lib.client import OpenlistClient
 from .lib.config import (
     AUTOBACKUP_GROUPS_WEBUI_MIGRATION_KEY,
+    BOOLEAN_CONFIG_KEYS,
+    CLEAR_EXTENSION_VALUES,
     EXTENSION_CONFIG_KEYS,
     GLOBAL_LEGACY_CONFIG_KEYS,
     LOCAL_TO_WEBUI_CONFIG_MAPPING,
@@ -22,6 +24,7 @@ from .lib.config import (
     WEBUI_CONFIG_MAPPING,
     GlobalConfigManager,
     UserConfigManager,
+    _atomic_write_json,
 )
 from .lib.onebot_files import (
     OneBotTargetProxy,
@@ -30,6 +33,7 @@ from .lib.onebot_files import (
     get_bot_caller,
     maybe_int_id,
     sanitize_remote_filename,
+    to_int_or_none,
 )
 from .services import (
     BackupService,
@@ -124,12 +128,20 @@ class OpenlistPlugin(Star):
 
     def _normalize_extension_list(self, value, key: str = "allowed_extensions") -> List[str]:
         if isinstance(value, str):
+            if value.strip().lower() in CLEAR_EXTENSION_VALUES:
+                return []
             extensions = [ext.strip().lower() for ext in value.split(",") if ext.strip()]
         elif isinstance(value, list):
             extensions = [str(ext).strip().lower() for ext in value if str(ext).strip()]
         else:
             return []
-        extensions = [ext if ext.startswith(".") else f".{ext}" for ext in extensions]
+        if len(extensions) == 1 and extensions[0].lstrip(".") in CLEAR_EXTENSION_VALUES:
+            return []
+        extensions = [
+            ext if ext.startswith(".") else f".{ext}"
+            for ext in extensions
+            if ext not in CLEAR_EXTENSION_VALUES and ext.lstrip(".") not in CLEAR_EXTENSION_VALUES
+        ]
         if key == "allowed_extensions" and set(extensions) == self.LEGACY_ALLOWED_EXTENSIONS:
             return []
         return extensions
@@ -163,6 +175,8 @@ class OpenlistPlugin(Star):
 
         for key in EXTENSION_CONFIG_KEYS:
             config[key] = self._normalize_extension_list(config.get(key), key=key)
+        for bkey in BOOLEAN_CONFIG_KEYS:
+            config[bkey] = self._get_bool_config(config, bkey, bool(defaults.get(bkey, False)))
 
         return config
 
@@ -206,7 +220,11 @@ class OpenlistPlugin(Star):
         """读取布尔配置。"""
         value = user_config.get(key, default)
         if isinstance(value, str):
-            return value.strip().lower() in ("true", "1", "yes", "on")
+            lowered = value.strip().lower()
+            if lowered in ("true", "1", "yes", "on", "开启", "启用"):
+                return True
+            if lowered in ("false", "0", "no", "off", "关闭", "禁用", ""):
+                return False
         return bool(value)
 
     def _get_transfer_config(self, user_config: Dict) -> Dict:
@@ -234,11 +252,17 @@ class OpenlistPlugin(Star):
             transfer_config=self._get_transfer_config(user_config),
         )
 
-    def _invalidate_openlist_cache(self, user_config: Dict, path: str = None, user_id: str = None):
-        """优先按 OpenList 服务器与目录精确失效缓存。"""
+    def _invalidate_openlist_cache(
+        self,
+        user_config: Dict,
+        path: str = None,
+        user_id: str = None,
+        include_subpaths: bool = True,
+    ):
+        """优先按 OpenList 服务器与目录（及子树）精确失效缓存。"""
         url = (user_config or {}).get("openlist_url", "")
         if url:
-            self.cache_manager.invalidate_path(url, path)
+            self.cache_manager.invalidate_path(url, path, include_subpaths=include_subpaths)
         elif user_id:
             self.cache_manager.clear_cache(user_id=user_id)
         else:
@@ -607,7 +631,7 @@ class OpenlistPlugin(Star):
     def get_user_config(self, user_id: str) -> Dict:
         """获取生效配置（全局共享模式返回全局配置；用户独立模式以全局为底叠加用户显式配置）"""
         global_cfg = self.get_global_config()
-        if not global_cfg.get("require_user_auth", False):
+        if not self._get_bool_config(global_cfg, "require_user_auth", False):
             return global_cfg
 
         user_mgr = self.get_user_config_manager(user_id)
@@ -616,12 +640,14 @@ class OpenlistPlugin(Star):
             return global_cfg
 
         explicit_keys = user_mgr.get_explicit_keys(raw_user)
+        user_overridden_keys = set()
         final_cfg = global_cfg.copy()
         for k, v in raw_user.items():
             if k == "setup_completed" or k.startswith("_"):
                 continue
             if k in explicit_keys:
                 final_cfg[k] = v
+                user_overridden_keys.add(k)
                 continue
 
             # 兼容旧版未记录 _explicit_keys 的用户配置文件
@@ -634,9 +660,26 @@ class OpenlistPlugin(Star):
                     is_default_value = True
             if not is_default_value:
                 final_cfg[k] = v
+                user_overridden_keys.add(k)
+
+        if "openlist_url" in user_overridden_keys:
+            user_url = str(final_cfg.get("openlist_url") or "").strip().rstrip("/")
+            global_url = str(global_cfg.get("openlist_url") or "").strip().rstrip("/")
+            if user_url != global_url:
+                for conn_key in ("username", "password", "token", "public_openlist_url", "fixed_base_directory"):
+                    if conn_key not in user_overridden_keys:
+                        final_cfg[conn_key] = ""
+
+        if ("username" in user_overridden_keys or "password" in user_overridden_keys) and "token" not in user_overridden_keys:
+            final_cfg["token"] = ""
+        if "username" in user_overridden_keys and "password" not in user_overridden_keys:
+            if str(final_cfg.get("username") or "").strip() != str(global_cfg.get("username") or "").strip():
+                final_cfg["password"] = ""
 
         for key in EXTENSION_CONFIG_KEYS:
             final_cfg[key] = self._normalize_extension_list(final_cfg.get(key), key=key)
+        for bkey in BOOLEAN_CONFIG_KEYS:
+            final_cfg[bkey] = self._get_bool_config(final_cfg, bkey, bool(global_cfg.get(bkey, False)))
 
         return final_cfg
 
@@ -759,8 +802,7 @@ class OpenlistPlugin(Star):
         """写入备份失败清单临时文件。"""
         retry_file = self._get_backup_retry_file(retry_key)
         try:
-            with open(retry_file, "w", encoding="utf-8") as f:
-                json.dump(state, f, ensure_ascii=False, indent=2)
+            _atomic_write_json(retry_file, state)
         except Exception as e:
             logger.warning(f"保存备份失败清单失败: {retry_file}, err={e}")
 
@@ -845,7 +887,10 @@ class OpenlistPlugin(Star):
 
     def _format_file_size(self, size: int) -> str:
         """格式化文件大小"""
-        size = size or 0
+        try:
+            size = max(0, int(size or 0))
+        except (TypeError, ValueError):
+            size = 0
         if size < 1024:
             return f"{size}B"
         elif size < 1024 * 1024:
@@ -994,23 +1039,40 @@ class OpenlistPlugin(Star):
             "支持群聊文件、私聊离线文件以及 QQ 闪传多文件（自动保留子目录结构）转存。",
         )
 
-    def _sanitize_filename(self, filename: str, fallback: str = "file", max_length: int = 100) -> str:
-        """生成可用于本地临时附件名的安全文件名片段，并保留文件扩展名。"""
+    @staticmethod
+    def _truncate_utf8(text: str, max_bytes: int) -> str:
+        encoded = text.encode("utf-8")
+        if len(encoded) <= max_bytes:
+            return text
+        return encoded[: max(0, max_bytes)].decode("utf-8", errors="ignore")
+
+    def _sanitize_filename(
+        self,
+        filename: str,
+        fallback: str = "file",
+        max_length: int = 100,
+        max_bytes: int = 150,
+    ) -> str:
+        """生成可用于本地临时附件名的安全文件名片段，保留文件扩展名并严格受限于字符数与 UTF-8 字节预算。"""
         raw = (filename or "").replace("\\", "/").split("/")[-1]
         stem_raw, ext_raw = os.path.splitext(raw)
         safe_ext = "".join(c for c in ext_raw if c.isalnum() or c in "._-").strip(" ")
         if safe_ext and not safe_ext.startswith("."):
             safe_ext = "." + safe_ext
-        if len(safe_ext) > 24:
+        if len(safe_ext) > 24 or len(safe_ext.encode("utf-8")) > 48:
             stem_raw = raw
             safe_ext = ""
 
         safe_stem = "".join(c for c in stem_raw if c.isalnum() or c in "._- ").strip(" .")
         if not safe_stem:
-            safe_stem = fallback
+            safe_stem = "".join(c for c in str(fallback or "file") if c.isalnum() or c in "._- ").strip(" .") or "file"
 
         keep_len = max(1, max_length - len(safe_ext))
-        safe_stem = safe_stem[:keep_len].rstrip(" .") or fallback[:keep_len]
+        keep_bytes = max(1, max_bytes - len(safe_ext.encode("utf-8")))
+        safe_stem = self._truncate_utf8(safe_stem[:keep_len], keep_bytes).rstrip(" .")
+        if not safe_stem:
+            fb_clean = "".join(c for c in str(fallback or "file") if c.isalnum() or c in "._- ").strip(" .") or "file"
+            safe_stem = self._truncate_utf8(fb_clean[:keep_len], keep_bytes).rstrip(" .") or "f"
         return f"{safe_stem}{safe_ext}"
 
     def _sanitize_remote_filename(self, filename: str, fallback: str = "file", max_length: int = 180) -> str:
@@ -1137,11 +1199,14 @@ class OpenlistPlugin(Star):
         """将下载链接写入 txt 附件发送，避免长文本被平台转为图片。"""
         links_dir = os.path.join(self.data_dir, "links")
         os.makedirs(links_dir, exist_ok=True)
+        raw_sender = str(event.get_sender_id() or "").strip()
+        safe_sender = "".join(c if c.isalnum() or c in "._-" else "_" for c in raw_sender).strip("._") or "user"
+        safe_sender = self._truncate_utf8(safe_sender, 40).rstrip("._") or "user"
         safe_base = self._sanitize_filename(file_name, "download")
         attachment_name = f"{safe_base}_download_link.txt"
         temp_file_path = os.path.join(
             links_dir,
-            f"{event.get_sender_id()}_{self._unique_suffix()}_{attachment_name}",
+            f"{safe_sender}_{self._unique_suffix()}_{attachment_name}",
         )
         content = (
             "OpenList 下载链接\n\n"
@@ -1167,10 +1232,11 @@ class OpenlistPlugin(Star):
         if not files:
             return f"{title}\n\n❌ 列表为空"
 
-        max_files_per_page = max(1, int(user_config.get("max_display_files", 20) or 20))
+        max_files_per_page = self._get_positive_int_config(user_config, "max_display_files", 20)
         total_items = len(files)
         total_pages = max(1, (total_items + max_files_per_page - 1) // max_files_per_page)
-        current_page = min(max(1, int(nav_state.get("current_page", 1) or 1)), total_pages)
+        raw_page = to_int_or_none(nav_state.get("current_page", 1))
+        current_page = min(max(1, raw_page if raw_page is not None else 1), total_pages)
         nav_state["current_page"] = current_page
 
         start_index = (current_page - 1) * max_files_per_page
@@ -1180,10 +1246,10 @@ class OpenlistPlugin(Star):
         result = f"{title}\n\n"
 
         for i, item in enumerate(items_to_display, start=start_index + 1):
-            name = item.get("name", "")
-            size = item.get("size", 0)
-            modified = item.get("modified", "")
-            is_dir = item.get("is_dir", False)
+            name = str(item.get("name") or "")
+            size = to_int_or_none(item.get("size")) or 0
+            modified = str(item.get("modified") or "")
+            is_dir = bool(item.get("is_dir", False))
 
             if is_dir:
                 icon = "📂"
@@ -1383,7 +1449,7 @@ class OpenlistPlugin(Star):
         async for result in self.backup_service.fullbackup_command(event, arg1, arg2):
             yield result
 
-    @openlist_group.command("autobackup", alias="自动备份")
+    @openlist_group.command("autobackup", alias=["自动备份"])
     async def autobackup_command(self, event: AstrMessageEvent, action: str = "show", target: str = "", path: str = ""):
         """配置群聊或私聊自动备份。
         示例：

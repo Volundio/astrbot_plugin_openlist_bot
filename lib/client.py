@@ -157,8 +157,8 @@ class OpenlistClient:
         fixed_base_directory: str = "",
         transfer_config: Optional[Dict] = None,
     ):
-        self.base_url = base_url.rstrip("/")
-        self.public_base_url = public_base_url.rstrip("/") if public_base_url else ""
+        self.base_url = (base_url or "").strip().rstrip("/")
+        self.public_base_url = (public_base_url or "").strip().rstrip("/") if public_base_url else ""
         self.username = username
         self.password = password
         self._explicit_token = bool(token)
@@ -317,13 +317,19 @@ class OpenlistClient:
             sock_connect=self.transfer_config["openlist_connect_timeout"],
         )
         self.session = aiohttp.ClientSession(timeout=default_timeout)
-        if not self.token and self.username and self.password:
-            cached = self._get_cached_token()
-            if cached:
-                self.token = cached
-            else:
-                await self.login()
-        return self
+        try:
+            if not self.token and self.username and self.password:
+                cached = self._get_cached_token()
+                if cached:
+                    self.token = cached
+                else:
+                    await self.login()
+            return self
+        except BaseException:
+            if self.session:
+                await self.session.close()
+                self.session = None
+            raise
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         if self.session:
@@ -339,12 +345,19 @@ class OpenlistClient:
             ) as resp:
                 if resp.status == 200:
                     result = await resp.json()
-                    if result.get("code") == 200:
-                        self.token = result.get("data", {}).get("token", "")
-                        self._set_cached_token(self.token)
-                        return True
+                    if isinstance(result, dict) and result.get("code") == 200:
+                        data = result.get("data")
+                        token_val = data.get("token", "") if isinstance(data, dict) else ""
+                        if token_val:
+                            self.token = token_val
+                            self._set_cached_token(self.token)
+                            return True
+                        logger.error(f"OpenList登录失败 - 响应缺少有效 token: {result}, 用户名: {self.username}")
+                        return False
                     else:
-                        logger.error(f"OpenList登录失败 - code: {result.get('code')}, message: {result.get('message', '未知错误')}, 用户名: {self.username}")
+                        code_val = result.get("code") if isinstance(result, dict) else None
+                        msg_val = result.get("message", "未知错误") if isinstance(result, dict) else str(result)
+                        logger.error(f"OpenList登录失败 - code: {code_val}, message: {msg_val}, 用户名: {self.username}")
                         return False
                 else:
                     error_text = await resp.text()
@@ -408,7 +421,8 @@ class OpenlistClient:
             f", 关键词: {keyword}, 路径: {path}",
         )
         if result and result.get("code") == 200:
-            content = result.get("data", {}).get("content")
+            data = result.get("data")
+            content = data.get("content") if isinstance(data, dict) else None
             return content if content is not None else []
         return []
 
@@ -416,7 +430,7 @@ class OpenlistClient:
         """Rewrite OpenList self-hosted /d/ or /p/ URLs to public_base_url when configured."""
         if not self.public_base_url or not raw_url:
             return raw_url
-        if raw_url.startswith(self.base_url):
+        if raw_url == self.base_url or raw_url.startswith((self.base_url + "/", self.base_url + "?")):
             return self.public_base_url + raw_url[len(self.base_url):]
         parsed_raw = urlparse(raw_url)
         parsed_base = urlparse(self.base_url)
@@ -541,9 +555,15 @@ class OpenlistClient:
                 sock_connect=self.transfer_config["upstream_connect_timeout"],
                 sock_read=self.transfer_config["upstream_read_timeout"],
             )
-            async with self.session.get(source_url, timeout=timeout) as source_response:
+            async with self.session.get(
+                source_url,
+                headers={"Accept-Encoding": "identity"},
+                timeout=timeout,
+            ) as source_response:
                 content_length = source_response.headers.get("Content-Length")
                 content_type = source_response.headers.get("Content-Type")
+                content_encoding = (source_response.headers.get("Content-Encoding") or "").strip().lower()
+                has_content_encoding = bool(content_encoding and content_encoding != "identity")
                 if self.transfer_config["debug_transfer_logging"]:
                     logger.info(
                         f"上游文件响应: HTTP {source_response.status}, source={source_host}, "
@@ -557,7 +577,7 @@ class OpenlistClient:
                     )
                     return False
 
-                if content_length:
+                if content_length and not has_content_encoding:
                     try:
                         upstream_size = int(content_length)
                         if file_size is None or (file_size == 0 and upstream_size > 0):
@@ -620,9 +640,15 @@ class OpenlistClient:
                 sock_connect=self.transfer_config["upstream_connect_timeout"],
                 sock_read=self.transfer_config["upstream_read_timeout"],
             )
-            async with self.session.get(source_url, timeout=timeout) as source_response:
+            async with self.session.get(
+                source_url,
+                headers={"Accept-Encoding": "identity"},
+                timeout=timeout,
+            ) as source_response:
                 content_length = source_response.headers.get("Content-Length")
                 content_type = source_response.headers.get("Content-Type")
+                content_encoding = (source_response.headers.get("Content-Encoding") or "").strip().lower()
+                has_content_encoding = bool(content_encoding and content_encoding != "identity")
                 if self.transfer_config["debug_transfer_logging"]:
                     logger.info(
                         f"上游文件本地下载响应: HTTP {source_response.status}, source={source_host}, "
@@ -637,7 +663,7 @@ class OpenlistClient:
                     return False
 
                 verify_size = expected_size
-                if content_length:
+                if content_length and not has_content_encoding:
                     try:
                         upstream_size = int(content_length)
                         if verify_size is None or verify_size == 0:
@@ -738,44 +764,69 @@ class OpenlistClient:
             except Exception as e:
                 logger.warning(f"解析 OpenList 上传目标失败: {host}:{port}, err={e}")
 
-        try:
-            request_started_at = time.monotonic()
-            async with self.session.put(
-                upload_url, data=payload, headers=headers, timeout=timeout
-            ) as response:
-                request_elapsed = time.monotonic() - request_started_at
-                logger.info(
-                    f"OpenList 上传响应: HTTP {response.status}, 文件: {filename}, "
-                    f"elapsed={request_elapsed:.2f}s"
+        for attempt in range(2):
+            current_payload = (
+                ProgressFilePayload(
+                    payload.file_path,
+                    payload._filename,
+                    payload.chunk_size,
+                    payload.progress_step,
+                    payload.debug_logging,
                 )
-                if response.status == 200:
-                    result = await response.json()
-                    if result.get("code") == 200:
-                        logger.info(f"流式上传完成: {filename} -> {target_path}")
-                        return True
-                    if result.get("code") == 401:
+                if attempt > 0 and isinstance(payload, ProgressFilePayload)
+                else payload
+            )
+            req_headers = {"File-Path": encoded_file_path}
+            if getattr(self, "token", ""):
+                req_headers["Authorization"] = self.token
+
+            try:
+                request_started_at = time.monotonic()
+                async with self.session.put(
+                    upload_url, data=current_payload, headers=req_headers, timeout=timeout
+                ) as response:
+                    request_elapsed = time.monotonic() - request_started_at
+                    logger.info(
+                        f"OpenList 上传响应: HTTP {response.status}, 文件: {filename}, "
+                        f"elapsed={request_elapsed:.2f}s"
+                    )
+                    if response.status == 200:
+                        result = await response.json()
+                        if isinstance(result, dict) and result.get("code") == 200:
+                            logger.info(f"流式上传完成: {filename} -> {target_path}")
+                            return True
+                        code_val = result.get("code") if isinstance(result, dict) else None
+                        if code_val == 401:
+                            self._invalidate_cached_token()
+                            if attempt == 0 and await self._maybe_refresh_token_and_retry(200, 401):
+                                if isinstance(payload, ProgressFilePayload):
+                                    continue
+                        logger.error(
+                            f"上传失败，服务器返回错误 - code: {code_val}, "
+                            f"message: {result.get('message', '未知错误') if isinstance(result, dict) else result}, "
+                            f"完整响应: {result}"
+                        )
+                        return False
+
+                    if response.status == 401:
                         self._invalidate_cached_token()
+                        if attempt == 0 and await self._maybe_refresh_token_and_retry(401):
+                            if isinstance(payload, ProgressFilePayload):
+                                continue
+                    error_text = await response.text()
                     logger.error(
-                        f"上传失败，服务器返回错误 - code: {result.get('code')}, "
-                        f"message: {result.get('message', '未知错误')}, 完整响应: {result}"
+                        f"上传失败 - HTTP状态: {response.status}, 响应内容: {error_text}, "
+                        f"目标路径: {target_path}/{filename}"
                     )
                     return False
-
-                if response.status == 401:
-                    self._invalidate_cached_token()
-                error_text = await response.text()
+            except Exception as e:
                 logger.error(
-                    f"上传失败 - HTTP状态: {response.status}, 响应内容: {error_text}, "
-                    f"目标路径: {target_path}/{filename}"
+                    f"OpenList PUT 请求失败: {e}, 文件: {filename}, source={source_desc}, "
+                    f"目标路径: {target_path}/{filename}",
+                    exc_info=True,
                 )
                 return False
-        except Exception as e:
-            logger.error(
-                f"OpenList PUT 请求失败: {e}, 文件: {filename}, source={source_desc}, "
-                f"目标路径: {target_path}/{filename}",
-                exc_info=True,
-            )
-            return False
+        return False
 
     async def mkdir(self, path: str, log_error: bool = True) -> bool:
         """在Openlist创建目录"""

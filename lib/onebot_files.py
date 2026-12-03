@@ -10,7 +10,11 @@ from astrbot.api import logger
 
 
 CQ_SEGMENT_RE = re.compile(r"\[CQ:([a-zA-Z0-9_]+)(?:,([^\]]*))?\]")
-FLASH_URL_RE = re.compile(r"https?://(?:[\w.-]*\.)?qfile\.qq\.com/[^\s\"'<>\]\\]+", re.IGNORECASE)
+FLASH_URL_RE = re.compile(
+    r"https?://(?:[\w.-]*\.)?qfile\.qq\.com/[A-Za-z0-9\-._~:/?#@!$&()*+,;=%]+",
+    re.IGNORECASE,
+)
+FLASH_TRAILING_PUNCT = ".,;:!?)>）】\"'，。；：！？"
 
 FLASH_SEGMENT_TYPES = {"flashtransfer", "flash_transfer", "flashfile"}
 MEDIA_UPLOAD_SEGMENT_TYPES = {"file", "image", "video"}
@@ -147,9 +151,24 @@ async def call_onebot_action(bot_or_event, action: str, **params):
         status_val = str(raw.get("status") or "").strip().lower()
         retcode_int = to_int_or_none(raw.get("retcode"))
         if status_val == "failed" or (raw.get("retcode") is not None and retcode_int not in (0, None)):
-            err_msg = raw.get("wording") or raw.get("message") or raw.get("msg") or f"retcode={raw.get('retcode')}"
+            err_msg = str(raw.get("wording") or raw.get("message") or raw.get("msg") or f"code={raw.get('retcode')}")
+            if retcode_int not in (0, None) and f"code={retcode_int}" not in err_msg:
+                err_msg = f"{err_msg} (code={retcode_int})"
             raise RuntimeError(f"OneBot {action} 调用失败: {err_msg}")
     return unwrap_action_data(raw)
+
+
+def _format_onebot_error(err: BaseException) -> str:
+    text = str(err or "").strip() or type(err).__name__
+    retcode = to_int_or_none(getattr(err, "retcode", None))
+    if retcode not in (0, None) and f"code={retcode}" not in text:
+        text = f"{text} (code={retcode})"
+    return text
+
+
+def _is_permanent_onebot_file_error(err_text: str) -> bool:
+    text = str(err_text or "")
+    return "文件不存在" in text or "code=-103" in text or "已过期" in text
 
 
 def is_self_event(event=None, raw_event=None) -> bool:
@@ -272,7 +291,7 @@ def extract_flash_share_code_from_url(url: str) -> Tuple[Optional[str], Optional
     """Return (fileset_id_if_known, share_code) parsed from a qfile.qq.com URL."""
     if not url or "qfile.qq.com" not in url.lower():
         return None, None
-    cleaned_url = url.strip().rstrip(".,;!)）】>\"'")
+    cleaned_url = url.strip().rstrip(FLASH_TRAILING_PUNCT)
     parsed = urlparse(cleaned_url)
     query = parse_qs(parsed.query or "")
     for key in ("fileset_id", "fileSetId", "file_set_id"):
@@ -301,7 +320,7 @@ def extract_flash_descriptors_from_text(text: str) -> List[Dict]:
     descriptors = []
     seen = set()
     for match in FLASH_URL_RE.finditer(text):
-        raw_url = match.group(0).rstrip(".,;!)）】>\"'")
+        raw_url = match.group(0).rstrip(FLASH_TRAILING_PUNCT)
         fileset_id, share_code = extract_flash_share_code_from_url(raw_url)
         key = fileset_id or share_code or raw_url
         if not key or key in seen:
@@ -361,6 +380,19 @@ def extract_flash_descriptors_from_segments(segments: List[Dict], include_plain_
     descriptors: List[Dict] = []
     seen = set()
 
+    def _record_desc_keys(desc: Dict):
+        for field in ("fileset_id", "share_code", "url"):
+            val = str(desc.get(field) or "").strip()
+            if val:
+                seen.add(val)
+
+    def _is_desc_seen(desc: Dict) -> bool:
+        for field in ("fileset_id", "share_code", "url"):
+            val = str(desc.get(field) or "").strip()
+            if val and val in seen:
+                return True
+        return False
+
     for segment in segments or []:
         if not isinstance(segment, dict):
             continue
@@ -377,27 +409,57 @@ def extract_flash_descriptors_from_segments(segments: List[Dict], include_plain_
                 or data.get("id")
             )
             share_code = data.get("share_code") or data.get("shareCode") or data.get("code")
-            url = str(data.get("url") or "").strip()
-            if not fileset_id and not share_code and url:
-                fileset_id, share_code = extract_flash_share_code_from_url(url)
-            key = str(fileset_id or share_code or url or "").strip()
-            if key and key not in seen:
-                seen.add(key)
-                descriptors.append({
-                    "fileset_id": str(fileset_id).strip() if fileset_id else None,
-                    "share_code": str(share_code).strip() if share_code else None,
-                    "url": url,
-                    "title": str(data.get("title") or data.get("name") or "").strip(),
-                })
+            url = str(data.get("url") or "").strip().rstrip(FLASH_TRAILING_PUNCT)
+            if url and not share_code:
+                parsed_fs, parsed_sc = extract_flash_share_code_from_url(url)
+                if not fileset_id and parsed_fs:
+                    fileset_id = parsed_fs
+                if parsed_sc:
+                    share_code = parsed_sc
+            desc = {
+                "fileset_id": str(fileset_id).strip() if fileset_id else None,
+                "share_code": str(share_code).strip() if share_code else None,
+                "url": url,
+                "title": str(data.get("title") or data.get("name") or "").strip(),
+            }
+            key = desc["fileset_id"] or desc["share_code"] or desc["url"]
+            if key and not _is_desc_seen(desc):
+                _record_desc_keys(desc)
+                descriptors.append(desc)
         elif seg_type == "json":
             raw_json = data.get("data") if "data" in data else data
-            _walk_json_for_flash(raw_json, descriptors, seen)
+            card_descriptors: List[Dict] = []
+            _walk_json_for_flash(raw_json, card_descriptors, set())
+            fs_descs = [d for d in card_descriptors if d.get("fileset_id")]
+            link_descs = [d for d in card_descriptors if not d.get("fileset_id")]
+            if fs_descs and link_descs:
+                primary = dict(fs_descs[0])
+                first_link = link_descs[0]
+                if not primary.get("share_code") and first_link.get("share_code"):
+                    primary["share_code"] = first_link["share_code"]
+                if not primary.get("url") and first_link.get("url"):
+                    primary["url"] = first_link["url"]
+                if not primary.get("title") and first_link.get("title"):
+                    primary["title"] = first_link["title"]
+                fs_descs[0] = primary
+                effective_card_descs = fs_descs
+            else:
+                effective_card_descs = card_descriptors
+
+            for desc in effective_card_descs:
+                key = desc.get("fileset_id") or desc.get("share_code") or desc.get("url")
+                if key and not _is_desc_seen(desc):
+                    _record_desc_keys(desc)
+                    descriptors.append(desc)
+            if fs_descs and link_descs:
+                for l_desc in link_descs:
+                    _record_desc_keys(l_desc)
         elif include_plain_text and seg_type == "text":
             text = str(data.get("text") or "")
             for desc in extract_flash_descriptors_from_text(text):
                 key = desc.get("fileset_id") or desc.get("share_code") or desc.get("url")
-                if key and key not in seen:
-                    seen.add(key)
+                if key and not _is_desc_seen(desc):
+                    _record_desc_keys(desc)
                     descriptors.append(desc)
 
     return descriptors
@@ -727,12 +789,13 @@ async def resolve_group_file_source(
     busid: int = 0,
     initial_url: str = "",
 ) -> Dict[str, str]:
-    """Resolve a group file into {'url': ..., 'local_path': ...}."""
+    """Resolve a group file into {'url': ..., 'local_path': ...} (with optional 'error' on failure)."""
     if is_http_url(initial_url):
         return {"url": initial_url.strip(), "local_path": ""}
     if not file_id or not get_bot_caller(bot_or_event):
         return {"url": "", "local_path": ""}
 
+    primary_error = ""
     if group_id not in (None, ""):
         try:
             res = await call_onebot_action(
@@ -745,9 +808,18 @@ async def resolve_group_file_source(
             if isinstance(res, dict) and is_http_url(res.get("url")):
                 return {"url": res["url"].strip(), "local_path": ""}
         except Exception as e:
-            logger.warning(f"获取群文件 URL 失败: group={group_id}, file_id={file_id}, err={e}")
+            primary_error = _format_onebot_error(e)
+            logger.warning(f"获取群文件 URL 失败: group={group_id}, file_id={file_id}, err={primary_error}")
+            if _is_permanent_onebot_file_error(primary_error):
+                return {"url": "", "local_path": "", "error": primary_error}
 
-    return await _resolve_via_get_file(bot_or_event, file_id)
+    fallback = await _resolve_via_get_file(bot_or_event, file_id)
+    if fallback.get("url") or fallback.get("local_path"):
+        return fallback
+    err_out = primary_error or fallback.get("error", "")
+    if err_out:
+        return {"url": "", "local_path": "", "error": err_out}
+    return {"url": "", "local_path": ""}
 
 
 async def resolve_private_file_source(
@@ -757,7 +829,7 @@ async def resolve_private_file_source(
     file_hash: Optional[str] = None,
     initial_url: str = "",
 ) -> Dict[str, str]:
-    """Resolve a private chat file into {'url': ..., 'local_path': ...}."""
+    """Resolve a private chat file into {'url': ..., 'local_path': ...} (with optional 'error' on failure)."""
     if is_http_url(initial_url):
         return {"url": initial_url.strip(), "local_path": ""}
     if not file_id or not get_bot_caller(bot_or_event):
@@ -771,6 +843,7 @@ async def resolve_private_file_source(
         variants.append(params)
     variants.append({"file_id": file_id})
 
+    primary_error = ""
     for params in variants:
         try:
             res = await call_onebot_action(bot_or_event, "get_private_file_url", **params)
@@ -779,9 +852,20 @@ async def resolve_private_file_source(
             if isinstance(res, str) and is_http_url(res):
                 return {"url": res.strip(), "local_path": ""}
         except Exception as e:
-            logger.debug(f"调用 get_private_file_url({params}) 失败: {e}")
+            err_str = _format_onebot_error(e)
+            logger.debug(f"调用 get_private_file_url({params}) 失败: {err_str}")
+            if not primary_error:
+                primary_error = err_str
+            if _is_permanent_onebot_file_error(err_str):
+                return {"url": "", "local_path": "", "error": err_str}
 
-    return await _resolve_via_get_file(bot_or_event, file_id)
+    fallback = await _resolve_via_get_file(bot_or_event, file_id)
+    if fallback.get("url") or fallback.get("local_path"):
+        return fallback
+    err_out = primary_error or fallback.get("error", "")
+    if err_out:
+        return {"url": "", "local_path": "", "error": err_out}
+    return {"url": "", "local_path": ""}
 
 
 async def resolve_media_segment_source(
@@ -820,6 +904,7 @@ async def _resolve_via_get_file(bot_or_event, file_id: str) -> Dict[str, str]:
     """Fallback file lookup via OneBot get_file action."""
     if not file_id or not get_bot_caller(bot_or_event):
         return {"url": "", "local_path": ""}
+    first_error = ""
     for key_name in ("file_id", "file"):
         try:
             res = await call_onebot_action(bot_or_event, "get_file", **{key_name: file_id})
@@ -831,7 +916,14 @@ async def _resolve_via_get_file(bot_or_event, file_id: str) -> Dict[str, str]:
                     if isinstance(local, str) and local and os.path.isfile(local):
                         return {"url": "", "local_path": local}
         except Exception as e:
-            logger.debug(f"调用 get_file({key_name}={file_id}) 失败: {e}")
+            err_str = _format_onebot_error(e)
+            logger.debug(f"调用 get_file({key_name}={file_id}) 失败: {err_str}")
+            if not first_error:
+                first_error = err_str
+            if _is_permanent_onebot_file_error(err_str):
+                return {"url": "", "local_path": "", "error": err_str}
+    if first_error:
+        return {"url": "", "local_path": "", "error": first_error}
     return {"url": "", "local_path": ""}
 
 

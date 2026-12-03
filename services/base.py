@@ -16,11 +16,21 @@ class PluginService:
     def __getattr__(self, name):
         return getattr(self.plugin, name)
 
+    @staticmethod
+    def _sanitize_temp_prefix(prefix: str, max_bytes: int = 40) -> str:
+        raw = str(prefix or "").strip()
+        cleaned = "".join(c if c.isalnum() or c in "._-" else "_" for c in raw).strip("._") or "temp"
+        encoded = cleaned.encode("utf-8")
+        if len(encoded) > max_bytes:
+            cleaned = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip("._") or "temp"
+        return cleaned
+
     def _make_temp_file_path(self, temp_dir_name: str, prefix: str, file_name: str) -> str:
         temp_dir = os.path.join(self.data_dir, temp_dir_name)
         os.makedirs(temp_dir, exist_ok=True)
-        safe_filename = self._sanitize_filename(file_name, prefix)
-        return os.path.join(temp_dir, f"{prefix}_{self._unique_suffix()}_{safe_filename}")
+        safe_prefix = self._sanitize_temp_prefix(prefix)
+        safe_filename = self._sanitize_filename(file_name, safe_prefix)
+        return os.path.join(temp_dir, f"{safe_prefix}_{self._unique_suffix()}_{safe_filename}")
 
     def _remove_file_quietly(self, file_path: str, log_prefix: str = "临时文件"):
         if not file_path or not os.path.exists(file_path):
@@ -54,6 +64,7 @@ class PluginService:
             temp_file_path = self._make_temp_file_path(temp_dir_name, temp_prefix, file_name)
             try:
                 refreshed_local_path = ""
+                refresh_error = ""
                 if callable(refresh_url):
                     try:
                         refreshed = await refresh_url()
@@ -62,10 +73,14 @@ class PluginService:
                                 current_url = refreshed["url"]
                             if refreshed.get("local_path") and os.path.isfile(refreshed["local_path"]):
                                 refreshed_local_path = refreshed["local_path"]
+                            if not current_url and not refreshed_local_path and refreshed.get("error"):
+                                refresh_error = str(refreshed["error"])
+                                reason = refresh_error
                         elif refreshed:
                             current_url = refreshed
                     except Exception as e:
-                        reason = str(e)
+                        refresh_error = str(e)
+                        reason = refresh_error
                         logger.warning(f"{prefix}备用上传刷新 URL 失败: {file_name}, attempt={attempt}/{attempts}, err={e}")
 
                 if refreshed_local_path:
@@ -75,8 +90,11 @@ class PluginService:
                     reason = "备用上传本地文件上传失败"
                     logger.warning(f"{prefix}备用上传文件 {file_name} 第 {attempt}/{attempts} 次失败: {reason}")
                 elif not current_url:
-                    reason = "备用上传无法获取下载 URL"
+                    reason = refresh_error or "备用上传无法获取下载 URL"
                     logger.warning(f"{prefix}备用上传文件 {file_name} 第 {attempt}/{attempts} 次失败: {reason}")
+                    is_perm_fn = getattr(self, "_is_permanent_group_file_error", None)
+                    if callable(is_perm_fn) and is_perm_fn(reason):
+                        break
                 else:
                     logger.info(f"{prefix}本地临时文件备用上传: {file_name}, attempt={attempt}/{attempts}")
                     if not await client.download_url_to_file(current_url, temp_file_path, file_name, file_size):

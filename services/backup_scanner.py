@@ -124,7 +124,7 @@ class BackupScanner(PluginService):
             )
             if files or folders:
                 return files, folders, None
-            if folder_id != "/" and (expected_count or 0) <= 0:
+            if folder_id != "/" and expected_count is not None and expected_count <= 0:
                 return files, folders, None
             if "file_count" not in params and "folder" in params:
                 return files, folders, None
@@ -140,6 +140,30 @@ class BackupScanner(PluginService):
         logger.error(f"递归获取群 {group_id} 目录 {current_path or '/'} 文件失败: {last_error}")
         return [], [], last_error
 
+    def _is_history_command_message(self, msg: Dict, segs: List[Dict]) -> bool:
+        """Return True if a history message is a plugin command like `ol <arg>` or `网盘 <arg>`."""
+        text_parts = [
+            str((seg.get("data") or {}).get("text") or "")
+            for seg in (segs or [])
+            if isinstance(seg, dict) and seg.get("type") == "text"
+        ]
+        candidate_text = "".join(text_parts).strip()
+        if not candidate_text:
+            raw_segs = normalize_message_segments(msg.get("raw_message"))
+            candidate_text = "".join(
+                str((seg.get("data") or {}).get("text") or "")
+                for seg in raw_segs
+                if isinstance(seg, dict) and seg.get("type") == "text"
+            ).strip()
+        if not candidate_text:
+            return False
+
+        stripped = self._strip_wake_prefix(candidate_text).strip()
+        if stripped.startswith("/"):
+            stripped = stripped.lstrip("/").strip()
+        parts = stripped.split()
+        return len(parts) >= 2 and parts[0].lower() in ("ol", "网盘")
+
     async def _collect_group_files_recursive(
         self,
         bot,
@@ -148,6 +172,8 @@ class BackupScanner(PluginService):
         current_path: str = "",
         cancel_event=None,
         expected_count: Optional[int] = None,
+        visited_folders: Optional[set] = None,
+        max_depth: int = 32,
     ) -> Tuple[List[Dict], Optional[str]]:
         """Recursively fetch group files and return (all_files, root_error)."""
         all_files: List[Dict] = []
@@ -155,6 +181,17 @@ class BackupScanner(PluginService):
             return all_files, "当前平台适配器不支持 OneBot 群文件接口"
         if cancel_event and cancel_event.is_set():
             return all_files, None
+        if max_depth <= 0:
+            logger.warning(f"⚠️ [群备份] 群 {group_id} 目录嵌套超过最大深度限制，跳过: {current_path or '/'}")
+            return all_files, None
+
+        if visited_folders is None:
+            visited_folders = set()
+        norm_folder_key = str(folder_id or "/").strip() or "/"
+        if norm_folder_key in visited_folders:
+            logger.warning(f"⚠️ [群备份] 检测到重复或循环群目录 ID={folder_id}，跳过: {current_path or '/'}")
+            return all_files, None
+        visited_folders.add(norm_folder_key)
 
         files, folders, err = await self._fetch_group_folder_listing(
             bot,
@@ -212,7 +249,7 @@ class BackupScanner(PluginService):
                 or str(sub_folder_id or "folder")
             )
             sub_expected = to_int_or_none(folder.get("total_file_count", folder.get("file_count")))
-            if sub_folder_id:
+            if sub_folder_id and str(sub_folder_id).strip() not in visited_folders:
                 sub_files, _ = await self._collect_group_files_recursive(
                     bot,
                     group_id,
@@ -220,6 +257,8 @@ class BackupScanner(PluginService):
                     f"{current_path}/{sub_folder_name}",
                     cancel_event=cancel_event,
                     expected_count=sub_expected,
+                    visited_folders=visited_folders,
+                    max_depth=max_depth - 1,
                 )
                 all_files.extend(sub_files)
 
@@ -282,19 +321,24 @@ class BackupScanner(PluginService):
                     if seg.get("type") != "file":
                         continue
                     data = seg.get("data") or {}
-                    raw_name = data.get("name") or data.get("file_name") or data.get("file") or ""
-                    if is_http_url(raw_name):
-                        raw_name = ""
+                    raw_name, resolved_url = self._extract_safe_name_and_url(
+                        [data.get("name"), data.get("filename"), data.get("file_name")],
+                        raw_file_field=data.get("file"),
+                        raw_url_field=data.get("url") or data.get("file_url"),
+                    )
                     file_id = data.get("file_id") or data.get("id")
-                    url = data.get("url") or data.get("file_url") or ""
-                    size = to_int_or_none(data.get("file_size", data.get("size")))
-                    busid = to_int_or_none(data.get("busid", data.get("bus_id"))) or 0
-                    fname = sanitize_remote_filename(str(raw_name), fallback="")
-                    if not fname and not file_id and not url:
+                    size = to_int_or_none(
+                        data.get("file_size") if data.get("file_size") is not None else data.get("size")
+                    )
+                    busid = to_int_or_none(
+                        data.get("busid") if data.get("busid") is not None else data.get("bus_id")
+                    ) or 0
+                    fname = sanitize_remote_filename(str(raw_name), fallback="") if raw_name else ""
+                    if not fname and not file_id and not resolved_url:
                         continue
                     if not fname:
                         fname = f"group_file_{len(history_file_items) + 1}"
-                    dedup_key = str(file_id) if file_id else f"{fname}:{size}:{url}"
+                    dedup_key = str(file_id).strip().strip("/") if file_id else f"{fname}:{size}:{resolved_url}"
                     if dedup_key in seen_files:
                         continue
                     seen_files.add(dedup_key)
@@ -305,11 +349,14 @@ class BackupScanner(PluginService):
                         "relative_path": fname,
                         "file_size": size,
                         "busid": busid,
-                        "url": url if is_http_url(url) else "",
+                        "url": resolved_url if is_http_url(resolved_url) else "",
                     })
 
-            descriptors = extract_flash_descriptors_from_segments(segs, include_plain_text=True)
+            is_cmd_msg = self._is_history_command_message(msg, segs)
+            descriptors = extract_flash_descriptors_from_segments(segs, include_plain_text=not is_cmd_msg)
             for desc in descriptors:
+                if cancel_event and cancel_event.is_set():
+                    break
                 key = desc.get("fileset_id") or desc.get("share_code") or desc.get("url")
                 if not key or key in seen_flash:
                     continue
@@ -450,26 +497,21 @@ class BackupScanner(PluginService):
         flash_descriptors: List[Dict] = []
 
         def add_private_file(data: Dict):
-            raw_name = (
-                data.get("name")
-                or data.get("file_name")
-                or data.get("filename")
-                or data.get("file")
-                or ""
+            raw_name, resolved_url = self._extract_safe_name_and_url(
+                [data.get("name"), data.get("filename"), data.get("file_name")],
+                raw_file_field=data.get("file"),
+                raw_url_field=data.get("url") or data.get("file_url"),
             )
-            if is_http_url(raw_name):
-                raw_name = ""
             file_id = data.get("file_id") or data.get("id") or ""
-            url = data.get("url") or data.get("file_url") or ""
-            if not url and is_http_url(data.get("file")):
-                url = str(data.get("file")).strip()
-            size = to_int_or_none(data.get("file_size", data.get("size")))
-            file_name = sanitize_remote_filename(str(raw_name), fallback="")
-            if not file_name and not file_id and not url:
+            size = to_int_or_none(
+                data.get("file_size") if data.get("file_size") is not None else data.get("size")
+            )
+            file_name = sanitize_remote_filename(str(raw_name), fallback="") if raw_name else ""
+            if not file_name and not file_id and not resolved_url:
                 return
             if not file_name:
                 file_name = f"private_file_{len(all_items) + 1}"
-            dedup_token = str(file_id) if file_id else f"{file_name}:{size}:{url}"
+            dedup_token = str(file_id).strip().strip("/") if file_id else f"{file_name}:{size}:{resolved_url}"
             if dedup_token in seen_file_keys:
                 return
             seen_file_keys.add(dedup_token)
@@ -481,7 +523,7 @@ class BackupScanner(PluginService):
                 "file_name": file_name,
                 "relative_path": file_name,
                 "file_size": size,
-                "url": url if is_http_url(url) else "",
+                "url": resolved_url if is_http_url(resolved_url) else "",
             })
 
         # 1. 拉取 OneBot 私聊消息历史（NapCat / Lagrange get_friend_msg_history）
@@ -498,9 +540,8 @@ class BackupScanner(PluginService):
                         break
                     if is_self_event(None, msg):
                         continue
-                    raw_text = str(msg.get("raw_message") or "").strip().lstrip("/")
-                    is_cmd_msg = raw_text.lower().startswith(("ol ", "网盘 "))
                     segs = normalize_message_segments(msg.get("message"))
+                    is_cmd_msg = self._is_history_command_message(msg, segs)
                     for seg in segs:
                         if seg.get("type") == "file":
                             add_private_file(seg.get("data") or {})

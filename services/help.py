@@ -11,7 +11,7 @@ class HelpService(PluginService):
         user_id = event.get_sender_id()
         user_config = self.get_user_config(user_id)
         global_cfg = self.get_global_config()
-        is_user_auth_mode = bool(global_cfg.get("require_user_auth", False))
+        is_user_auth_mode = self._get_bool_config(global_cfg, "require_user_auth", False)
 
         help_text = """📚 OpenList 助手帮助
 💡 您也可以使用别名 `网盘` 代替 `ol`。
