@@ -140,6 +140,33 @@ class UploadService(PluginService):
         )
         return media_segments, flash_descriptors
 
+    def _is_plugin_owned_temp_path(self, file_path: Optional[str]) -> bool:
+        """判断本地文件路径是否位于本插件私有数据目录内，防止误删 NapCat/框架共享缓存文件。"""
+        if not file_path:
+            return False
+        try:
+            real_file = os.path.realpath(file_path)
+            real_data = os.path.realpath(self.data_dir)
+            return real_file.startswith(real_data + os.sep)
+        except OSError:
+            return False
+
+    @staticmethod
+    def _extract_local_file_uri_path(value: str) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return ""
+        lower = raw.lower()
+        if lower.startswith("file://"):
+            parsed = urlparse(raw)
+            path = unquote(parsed.path or "")
+            if os.name == "nt" and len(path) >= 3 and path[0] == "/" and path[2] == ":":
+                path = path[1:]
+            return path
+        if is_http_url(raw) or lower.startswith("base64://"):
+            return ""
+        return raw
+
     def _extract_component_fallbacks(self, event: AstrMessageEvent) -> List[Dict]:
         """当平台未提供 OneBot raw_message 段时，从 AstrBot 消息组件提取可上传附件。"""
         get_messages = getattr(event, "get_messages", None)
@@ -154,6 +181,9 @@ class UploadService(PluginService):
                 seg_type = comp_cls
             else:
                 continue
+            comp_size = read_field(comp, "file_size")
+            if comp_size is None:
+                comp_size = read_field(comp, "size")
             segments.append({
                 "type": seg_type,
                 "data": {
@@ -161,7 +191,7 @@ class UploadService(PluginService):
                     "file": read_field(comp, "file") or "",
                     "file_id": read_field(comp, "file_id") or "",
                     "url": read_field(comp, "url") or "",
-                    "file_size": read_field(comp, "file_size") or read_field(comp, "size"),
+                    "file_size": comp_size,
                     "busid": read_field(comp, "busid", 0),
                 },
                 "_component": comp,
@@ -186,29 +216,49 @@ class UploadService(PluginService):
         notice_type = read_field(raw_message, "notice_type")
         if notice_type in ("offline_file", "group_upload"):
             file_info = read_field(raw_message, "file", {}) or {}
-            file_name = (
-                read_field(file_info, "name")
-                or read_field(file_info, "file_name")
-                or read_field(file_info, "file")
-            )
+            raw_file_field = read_field(file_info, "file")
+            file_url = str(read_field(file_info, "url") or read_field(raw_message, "url") or "").strip()
+            if not is_http_url(file_url) and is_http_url(raw_file_field):
+                file_url = str(raw_file_field).strip()
+
+            file_name = ""
+            for cand in (read_field(file_info, "name"), read_field(file_info, "file_name")):
+                if cand in (None, ""):
+                    continue
+                cand_str = str(cand).strip()
+                if is_http_url(cand_str):
+                    cand_str = self._basename_from_url(cand_str)
+                elif cand_str.lower().startswith("base64://"):
+                    cand_str = ""
+                elif cand_str.lower().startswith("file://"):
+                    cand_str = os.path.basename(self._extract_local_file_uri_path(cand_str).replace("\\", "/"))
+                if cand_str:
+                    file_name = cand_str
+                    break
+            if not file_name and raw_file_field not in (None, ""):
+                local_from_raw = self._extract_local_file_uri_path(str(raw_file_field))
+                if local_from_raw:
+                    file_name = os.path.basename(local_from_raw.replace("\\", "/")) or local_from_raw
+            if not file_name and file_url:
+                file_name = self._basename_from_url(file_url)
+
             file_id = (
                 read_field(file_info, "id")
                 or read_field(file_info, "file_id")
                 or read_field(raw_message, "file_id")
             )
-            file_url = read_field(file_info, "url") or read_field(raw_message, "url") or ""
             file_size = to_int_or_none(
                 read_field(file_info, "size", read_field(raw_message, "file_size"))
             )
             busid = to_int_or_none(read_field(file_info, "busid", read_field(raw_message, "busid"))) or 0
-            if file_name or file_id or file_url:
+            if file_name or file_id or file_url or raw_file_field:
                 media_segments.append({
                     "type": "file",
                     "data": {
                         "name": file_name or "",
-                        "file": file_name or "",
+                        "file": str(raw_file_field) if raw_file_field not in (None, "") else (file_name or ""),
                         "file_id": file_id or "",
-                        "url": file_url,
+                        "url": file_url if is_http_url(file_url) else "",
                         "file_size": file_size,
                         "busid": busid,
                         "file_hash": read_field(file_info, "file_hash") or read_field(file_info, "hash"),
@@ -222,19 +272,32 @@ class UploadService(PluginService):
                     group_id = read_field(raw_message, "group_id")
 
         # 2. 处理普通消息段与闪传卡片/链接
-        if not media_segments and isinstance(raw_message, dict):
-            segments = normalize_message_segments(raw_message.get("message"))
+        raw_msg_content = read_field(raw_message, "message")
+        if not media_segments and raw_msg_content is not None:
+            segments = normalize_message_segments(raw_msg_content)
             media_segments, flash_descriptors = self._extract_uploadable_entries_from_segments(
                 segments,
                 include_plain_flash_links=not is_cmd,
             )
 
-        # 3. 兜底：从 AstrBot 消息组件提取附件或从纯文本提取闪传链接
+        # 3. 兜底：从 AstrBot 消息组件提取附件/闪传卡片或从纯文本提取闪传链接
         if not media_segments and not flash_descriptors:
             comp_segments = self._extract_component_fallbacks(event)
             if comp_segments:
                 media_segments = comp_segments
-            elif not is_cmd:
+            get_messages = getattr(event, "get_messages", None)
+            raw_comps = (get_messages() or []) if callable(get_messages) else []
+            comp_json_segments = [
+                {"type": "json", "data": {"data": read_field(comp, "data")}}
+                for comp in raw_comps
+                if type(comp).__name__.lower() == "json" and read_field(comp, "data")
+            ]
+            if comp_json_segments:
+                flash_descriptors = extract_flash_descriptors_from_segments(
+                    comp_json_segments,
+                    include_plain_text=False,
+                )
+            if not media_segments and not flash_descriptors and not is_cmd:
                 flash_descriptors = extract_flash_descriptors_from_text(getattr(event, "message_str", "") or "")
 
         if not media_segments and not flash_descriptors:
@@ -287,15 +350,27 @@ class UploadService(PluginService):
         return posixpath.basename(path.rstrip("/"))
 
     def _build_segment_filename(self, segment_type: str, data: Dict, source_url: str) -> str:
-        candidate = (
-            data.get("name")
-            or data.get("filename")
-            or data.get("file_name")
-            or ""
-        )
+        candidate = ""
+        for raw_cand in (data.get("name"), data.get("filename"), data.get("file_name")):
+            if raw_cand in (None, ""):
+                continue
+            cand_text = str(raw_cand).strip()
+            if not cand_text or cand_text.lower().startswith("base64://"):
+                continue
+            if is_http_url(cand_text):
+                cand_text = self._basename_from_url(cand_text)
+            elif cand_text.lower().startswith("file://"):
+                local_p = self._extract_local_file_uri_path(cand_text)
+                cand_text = os.path.basename(local_p.replace("\\", "/"))
+            if cand_text:
+                candidate = cand_text
+                break
+
         file_value = str(data.get("file") or "")
-        if not candidate and file_value and not is_http_url(file_value):
-            candidate = os.path.basename(file_value.replace("\\", "/"))
+        if not candidate and file_value:
+            local_from_file = self._extract_local_file_uri_path(file_value)
+            if local_from_file:
+                candidate = os.path.basename(local_from_file.replace("\\", "/"))
         if not candidate:
             candidate = self._basename_from_url(file_value) or self._basename_from_url(source_url)
 
@@ -317,6 +392,7 @@ class UploadService(PluginService):
         return self._get_event_group_id(event)
 
     async def _build_upload_item(self, event: AstrMessageEvent, message_data: Dict, segment: Dict) -> Dict:
+        onebot_target = self._resolve_onebot_target(event)
         segment_type = str(segment.get("type") or "").lower()
         data = segment.get("data") or {}
         file_component = segment.get("_component")
@@ -326,8 +402,9 @@ class UploadService(PluginService):
             source_url = file_value.strip()
 
         local_path = ""
-        if not source_url and file_value and os.path.isfile(file_value):
-            local_path = file_value
+        local_candidate = self._extract_local_file_uri_path(file_value)
+        if not source_url and local_candidate and os.path.isfile(local_candidate):
+            local_path = local_candidate
 
         file_id = data.get("file_id") or data.get("id")
         file_hash = data.get("file_hash") or data.get("hash")
@@ -337,15 +414,15 @@ class UploadService(PluginService):
 
         if segment_type == "file" and not source_url and not local_path and file_id:
             if group_id not in (None, ""):
-                resolved = await resolve_group_file_source(event, group_id, str(file_id), busid=busid)
+                resolved = await resolve_group_file_source(onebot_target, group_id, str(file_id), busid=busid)
             else:
                 resolved = await resolve_private_file_source(
-                    event, user_id, str(file_id), file_hash=file_hash
+                    onebot_target, user_id, str(file_id), file_hash=file_hash
                 )
             source_url = resolved.get("url", "")
             local_path = resolved.get("local_path", "")
         elif segment_type in ("image", "video") and not source_url and not local_path:
-            resolved = await resolve_media_segment_source(event, segment_type, data)
+            resolved = await resolve_media_segment_source(onebot_target, segment_type, data)
             source_url = resolved.get("url", "")
             local_path = resolved.get("local_path", "")
 
@@ -355,9 +432,10 @@ class UploadService(PluginService):
             if callable(get_file_fn):
                 try:
                     fetched = await get_file_fn()
-                    if fetched and os.path.isfile(fetched):
-                        local_path = fetched
-                        component_temp_file = True
+                    fetched_path = self._extract_local_file_uri_path(str(fetched or "")) or str(fetched or "")
+                    if fetched_path and os.path.isfile(fetched_path):
+                        local_path = fetched_path
+                        component_temp_file = self._is_plugin_owned_temp_path(local_path)
                 except Exception as e:
                     logger.warning(f"从消息组件获取本地附件失败: {e}")
 
@@ -371,10 +449,10 @@ class UploadService(PluginService):
         async def refresh_url():
             if segment_type == "file" and file_id:
                 if group_id not in (None, ""):
-                    return await resolve_group_file_source(event, group_id, str(file_id), busid=busid)
-                return await resolve_private_file_source(event, user_id, str(file_id), file_hash=file_hash)
+                    return await resolve_group_file_source(onebot_target, group_id, str(file_id), busid=busid)
+                return await resolve_private_file_source(onebot_target, user_id, str(file_id), file_hash=file_hash)
             if segment_type in ("image", "video"):
-                return await resolve_media_segment_source(event, segment_type, data)
+                return await resolve_media_segment_source(onebot_target, segment_type, data)
             return None
 
         return {
@@ -407,12 +485,14 @@ class UploadService(PluginService):
         try:
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(source_url, headers={"Range": "bytes=0-0"}) as response:
-                    content_range = response.headers.get("Content-Range", "")
-                    if "/" in content_range:
-                        size = to_int_or_none(content_range.rsplit("/", 1)[-1])
-                        if size is not None:
-                            return size
-                    return to_int_or_none(response.headers.get("Content-Length"))
+                    if response.status in (206, 416):
+                        content_range = response.headers.get("Content-Range", "")
+                        if "/" in content_range:
+                            return to_int_or_none(content_range.rsplit("/", 1)[-1])
+                        return None
+                    if response.status == 200:
+                        return to_int_or_none(response.headers.get("Content-Length"))
+                    return None
         except Exception as e:
             logger.warning(f"探测文件大小失败: url={source_url}, err={e}")
             return None
@@ -495,48 +575,50 @@ class UploadService(PluginService):
 
         # 解析所有待上传条目（包含展开 QQ 闪传多文件集）
         upload_items: List[Dict] = []
-        for seg in media_segments:
-            upload_items.append(await self._build_upload_item(event, upload_message, seg))
-
-        if flash_descriptors:
-            yield event.plain_result(f"⚡ 正在解析 QQ 闪传文件集（共 {len(flash_descriptors)} 个闪传任务）...")
-            for desc in flash_descriptors:
-                fileset_id, flash_files = await resolve_flash_transfer_files(event, desc)
-                if not flash_files:
-                    label = desc.get("fileset_id") or desc.get("share_code") or desc.get("url") or "未知闪传"
-                    yield event.plain_result(
-                        f"❌ 无法解析 QQ 闪传文件列表：{label}\n"
-                        "提示：请确认当前 OneBot 协议端（如 NapCat）支持闪传扩展接口，且闪传未过期。"
-                    )
-                    continue
-                for f_item in flash_files:
-                    rel_path = sanitize_relative_subpath(
-                        f_item.get("relative_path") or f_item.get("file_name") or "flash_file",
-                        fallback_name=f_item.get("file_name") or "flash_file",
-                    )
-                    upload_items.append({
-                        "type": "flashtransfer",
-                        "name": posixpath.basename(rel_path) or f_item.get("file_name") or "flash_file",
-                        "relative_path": rel_path,
-                        "size": f_item.get("file_size"),
-                        "url": f_item.get("url") or "",
-                        "local_path": f_item.get("local_path") or "",
-                        "cleanup_local": False,
-                        "refresh_url": f_item.get("refresh_url"),
-                        "is_flash": True,
-                        "fileset_id": fileset_id,
-                    })
-
-        if not upload_items:
-            return
-
-        max_upload_size_mb = self._get_size_limit_mb(user_config, "max_upload_size", 100)
-        max_upload_size = max_upload_size_mb * 1024 * 1024
-        total = len(upload_items)
-        success_count = 0
-        fail_count = 0
-
         try:
+            for seg in media_segments:
+                upload_items.append(await self._build_upload_item(event, upload_message, seg))
+
+            if flash_descriptors:
+                onebot_target = self._resolve_onebot_target(event)
+                yield event.plain_result(f"⚡ 正在解析 QQ 闪传文件集（共 {len(flash_descriptors)} 个闪传任务）...")
+                for desc in flash_descriptors:
+                    fileset_id, flash_files = await resolve_flash_transfer_files(onebot_target, desc)
+                    if not flash_files:
+                        label = desc.get("fileset_id") or desc.get("share_code") or desc.get("url") or "未知闪传"
+                        yield event.plain_result(
+                            f"❌ 无法解析 QQ 闪传文件列表：{label}\n"
+                            "提示：请确认当前 OneBot 协议端（如 NapCat）支持闪传扩展接口，且闪传未过期。"
+                        )
+                        continue
+                    for f_item in flash_files:
+                        rel_path = sanitize_relative_subpath(
+                            f_item.get("relative_path") or f_item.get("file_name") or "flash_file",
+                            fallback_name=f_item.get("file_name") or "flash_file",
+                        )
+                        upload_items.append({
+                            "type": "flashtransfer",
+                            "name": posixpath.basename(rel_path) or f_item.get("file_name") or "flash_file",
+                            "relative_path": rel_path,
+                            "size": f_item.get("file_size"),
+                            "url": f_item.get("url") or "",
+                            "local_path": f_item.get("local_path") or "",
+                            "cleanup_local": False,
+                            "refresh_url": f_item.get("refresh_url"),
+                            "is_flash": True,
+                            "fileset_id": fileset_id,
+                        })
+
+            if not upload_items:
+                return
+
+            max_upload_size_mb = self._get_size_limit_mb(user_config, "max_upload_size", 100)
+            max_upload_size = max_upload_size_mb * 1024 * 1024
+            total = len(upload_items)
+            success_count = 0
+            fail_count = 0
+            uploaded_dirs = set()
+
             async with self._create_openlist_client(user_config) as client:
                 result = await client.list_files(target_path, per_page=1)
                 if result is None:
@@ -648,18 +730,21 @@ class UploadService(PluginService):
 
                         if success:
                             success_count += 1
+                            uploaded_dirs.add(item_target_dir)
                         else:
                             fail_count += 1
                             yield event.plain_result(f"❌ 上传失败: {rel_path}")
                     finally:
-                        if cleanup_local and local_path:
+                        if cleanup_local and local_path and self._is_plugin_owned_temp_path(local_path):
                             self._remove_file_quietly(local_path, "上传组件临时文件")
+                            item["cleanup_local"] = False
 
                 if success_count:
-                    self._invalidate_openlist_cache(user_config, target_path, user_id)
+                    for dirty_dir in {self._normalize_openlist_path(target_path)} | uploaded_dirs:
+                        self._invalidate_openlist_cache(user_config, dirty_dir, user_id)
                     result = await client.list_files(target_path, per_page=0, refresh=True)
                     if result:
-                        files = result.get("content", [])
+                        files = result.get("content") or []
                         self._update_user_navigation_state(nav_key, target_path, files)
                         formatted_list = self._format_file_list(files, target_path, user_config, nav_key)
                         yield event.plain_result(f"📁 当前目录已更新:\n\n{formatted_list}")
@@ -672,3 +757,13 @@ class UploadService(PluginService):
         except Exception as e:
             logger.error(f"用户 {user_id} 最近附件/闪传上传失败: {e}", exc_info=True)
             yield event.plain_result(f"❌ 上传失败: {str(e)}\n💡 提示: 管理员可在后台日志中查看详细错误信息")
+        finally:
+            for pending_item in upload_items:
+                pending_local = pending_item.get("local_path") or ""
+                if (
+                    pending_item.get("cleanup_local")
+                    and pending_local
+                    and self._is_plugin_owned_temp_path(pending_local)
+                ):
+                    self._remove_file_quietly(pending_local, "上传组件临时文件")
+                    pending_item["cleanup_local"] = False

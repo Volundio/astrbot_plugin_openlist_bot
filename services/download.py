@@ -33,7 +33,10 @@ class DownloadService(PluginService):
         user_id = event.get_sender_id()
         nav_key = self._get_navigation_state_key(event)
         file_name = file_item.get("name", "")
-        file_size = file_item.get("size", 0)
+        try:
+            file_size = int(file_item.get("size") or 0)
+        except (TypeError, ValueError):
+            file_size = 0
         file_path = full_path_override or ""
         temp_file_path = None
         sent_file = False
@@ -84,7 +87,8 @@ class DownloadService(PluginService):
                         "请使用 ol ls 获取下载链接。"
                     )
                     return
-                temp_file_path = self._make_temp_file_path("downloads", str(user_id), file_name)
+                safe_uid = "".join(c if c.isalnum() or c in "._-" else "_" for c in str(user_id or "")).strip("._") or "user"
+                temp_file_path = self._make_temp_file_path("downloads", safe_uid, file_name)
                 yield event.plain_result(f"📥 开始下载: {file_name}\n💾 大小: {self._format_file_size(file_size)}")
                 timeout = aiohttp.ClientTimeout(
                     total=None,
@@ -94,6 +98,20 @@ class DownloadService(PluginService):
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     async with session.get(download_url, headers=download_headers) as response:
                         if response.status == 200:
+                            resp_len_raw = response.headers.get("Content-Length")
+                            try:
+                                resp_size = int(resp_len_raw) if resp_len_raw is not None else 0
+                            except (TypeError, ValueError):
+                                resp_size = 0
+                            if not file_size and resp_size > 0:
+                                file_size = resp_size
+                            if max_download_size_mb > 0 and resp_size > max_download_size:
+                                size_mb = resp_size / (1024 * 1024)
+                                yield event.plain_result(
+                                    f"❌ 文件过大：{size_mb:.1f}MB > {max_download_size_mb}MB\n"
+                                    "请使用 ol ls 获取下载链接。"
+                                )
+                                return
                             with open(temp_file_path, "wb") as f:
                                 downloaded = 0
                                 async for chunk in response.content.iter_chunked(65536):

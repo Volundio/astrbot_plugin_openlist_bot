@@ -24,23 +24,58 @@ class PreviewService(PluginService):
         ".ts", ".vue", ".sql", ".csv", ".properties", ".env",
     }
 
+    def _get_preview_size_limit_mb(self, user_config: dict) -> int:
+        raw_val = user_config.get("max_preview_size", 10)
+        if raw_val is None or isinstance(raw_val, bool):
+            return 10
+        try:
+            val = int(raw_val)
+        except (TypeError, ValueError):
+            logger.warning(f"配置 max_preview_size 的值无效: {raw_val!r}，已使用默认值 10MB")
+            return 10
+        if val < -1:
+            logger.warning(f"配置 max_preview_size 的值无效: {val}，已使用默认值 10MB")
+            return 10
+        return val
+
     def _decode_preview_bytes(self, content_bytes: bytes) -> str:
         if not content_bytes:
             return ""
+        for enc in ("utf-8-sig", "utf-8"):
+            try:
+                return content_bytes.decode(enc).strip()
+            except UnicodeDecodeError as err:
+                if (
+                    err.end == len(content_bytes)
+                    and err.reason in ("unexpected end of data", "incomplete multibyte sequence")
+                    and 0 < (len(content_bytes) - err.start) <= 3
+                ):
+                    try:
+                        return content_bytes[: err.start].decode(enc).strip()
+                    except UnicodeDecodeError:
+                        pass
         if chardet is not None:
             try:
                 detection = chardet.detect(content_bytes)
-                encoding = detection.get("encoding") or "utf-8"
+                encoding = detection.get("encoding")
                 confidence = detection.get("confidence", 0)
-                logger.debug(f"文本预览编码检测: {encoding}, 置信度: {confidence:.2f}")
-                return content_bytes.decode(encoding, errors="ignore").strip()
+                if encoding and confidence >= 0.5:
+                    logger.debug(f"文本预览编码检测: {encoding}, 置信度: {confidence:.2f}")
+                    return content_bytes.decode(encoding, errors="ignore").strip()
             except (LookupError, UnicodeError, Exception):
                 pass
-        for enc in ("utf-8-sig", "utf-8", "gb18030"):
-            try:
-                return content_bytes.decode(enc).strip()
-            except UnicodeDecodeError:
-                continue
+        try:
+            return content_bytes.decode("gb18030").strip()
+        except UnicodeDecodeError as err:
+            if (
+                err.end == len(content_bytes)
+                and err.reason in ("unexpected end of data", "incomplete multibyte sequence")
+                and 0 < (len(content_bytes) - err.start) <= 3
+            ):
+                try:
+                    return content_bytes[: err.start].decode("gb18030").strip()
+                except UnicodeDecodeError:
+                    pass
         return content_bytes.decode("utf-8", errors="ignore").strip()
 
     async def preview_command(self, event: AstrMessageEvent, path: str = ""):
@@ -58,7 +93,7 @@ class PreviewService(PluginService):
         nav_key = self._get_navigation_state_key(event)
         user_config = self.get_user_config(user_id)
 
-        max_preview_size_mb = int(user_config.get("max_preview_size", 10) or 0)
+        max_preview_size_mb = self._get_preview_size_limit_mb(user_config)
         if max_preview_size_mb == -1:
             yield event.plain_result(
                 "❌ 预览功能已禁用。\n"
@@ -81,7 +116,7 @@ class PreviewService(PluginService):
         item = None
         path_or_num = path
         path_candidates = []
-        if path_or_num.isdigit():
+        if path_or_num.isascii() and path_or_num.isdecimal():
             number = int(path_or_num)
             item = self._get_item_by_number(nav_key, number)
             if item:
@@ -137,8 +172,15 @@ class PreviewService(PluginService):
                         return
 
                 file_name = item.get("name", "")
-                file_size = item.get("size", 0) or 0
+                try:
+                    file_size = int(item.get("size") or 0)
+                except (TypeError, ValueError):
+                    file_size = 0
                 ext = os.path.splitext(file_name)[1].lower()
+                if not ext and file_name.startswith("."):
+                    dot_name = file_name.lower()
+                    if dot_name in self.TEXT_EXTENSIONS or dot_name in self.ARCHIVE_EXTENSIONS:
+                        ext = dot_name
                 if not self._is_extension_allowed(file_name, user_config):
                     yield event.plain_result(
                         f"❌ 文件类型不允许预览: {file_name}\n"
@@ -200,9 +242,12 @@ class PreviewService(PluginService):
 
                 text_length = self._get_positive_int_config(user_config, "text_preview_length", 1000)
                 max_read_bytes = max(4096, text_length * 4)
-                if "Range" not in download_headers and "range" not in download_headers:
-                    download_headers = dict(download_headers)
-                    download_headers["Range"] = f"bytes=0-{max_read_bytes - 1}"
+                base_headers = dict(download_headers)
+                request_headers = dict(base_headers)
+                injected_range = False
+                if "Range" not in request_headers and "range" not in request_headers:
+                    request_headers["Range"] = f"bytes=0-{max_read_bytes - 1}"
+                    injected_range = True
 
                 timeout = aiohttp.ClientTimeout(
                     total=60,
@@ -210,18 +255,29 @@ class PreviewService(PluginService):
                     sock_read=self._get_positive_int_config(user_config, "upstream_read_timeout", 180),
                 )
                 buffer = bytearray()
+
+                async def _read_bounded(resp_obj):
+                    async for chunk in resp_obj.content.iter_chunked(16384):
+                        if not chunk:
+                            continue
+                        remaining = max_read_bytes - len(buffer)
+                        buffer.extend(chunk[:remaining])
+                        if len(buffer) >= max_read_bytes:
+                            break
+
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(download_url, headers=download_headers) as resp:
-                        if resp.status not in (200, 206):
+                    async with session.get(download_url, headers=request_headers) as resp:
+                        if resp.status == 416 and injected_range:
+                            async with session.get(download_url, headers=base_headers) as retry_resp:
+                                if retry_resp.status not in (200, 206):
+                                    yield event.plain_result(f"❌ 下载文件失败: HTTP {retry_resp.status}")
+                                    return
+                                await _read_bounded(retry_resp)
+                        elif resp.status not in (200, 206):
                             yield event.plain_result(f"❌ 下载文件失败: HTTP {resp.status}")
                             return
-                        async for chunk in resp.content.iter_chunked(16384):
-                            if not chunk:
-                                continue
-                            remaining = max_read_bytes - len(buffer)
-                            buffer.extend(chunk[:remaining])
-                            if len(buffer) >= max_read_bytes:
-                                break
+                        else:
+                            await _read_bounded(resp)
 
                 decoded_text = self._decode_preview_bytes(bytes(buffer))
                 preview_text = decoded_text[:text_length]
